@@ -382,14 +382,14 @@ void SectionHeader::mouseUp (const juce::MouseEvent& e)
 
 // ---- Form ------------------------------------------------------------------------------------------------
 
-void Form::addRow (const juce::String& label, std::vector<juce::Component*> components, std::vector<float> weights)
+void Form::addRow (const juce::String& label, std::vector<juce::Component*> components, std::vector<float> weights, int height)
 {
     Row r;
     r.label = label;
     r.components = std::move (components);
     r.weights = std::move (weights);
     r.weights.resize (r.components.size(), 1.0f);
-    r.height = rowHeight;
+    r.height = height > 0 ? height : rowHeight;
     for (auto* c : r.components) addAndMakeVisible (c);
     rows.push_back (std::move (r));
 }

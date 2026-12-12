@@ -145,7 +145,7 @@ public:
     int padX = 12, padY = 8;
 
     /** A labelled row; the components share the value column according to their weights (default: equal). */
-    void addRow (const juce::String& label, std::vector<juce::Component*> components, std::vector<float> weights = {});
+    void addRow (const juce::String& label, std::vector<juce::Component*> components, std::vector<float> weights = {}, int height = 0);
     /** A row spanning both columns. */
     void addWide (juce::Component* component, int height = 0);
     /** Extra vertical space between two rows. */

@@ -9,7 +9,6 @@ void closeAllDialogs() { panels::closeDialogs(); }
 } // namespace vm::ui
 namespace vm::ui
 { // TEMP STUBS
-void showScaleEditor (AppContext&, juce::Component*) {}
 void showTempoDialog (AppContext&, juce::Component*) {}
 void showExportDialog (AppContext&, juce::Component*) {}
 }
