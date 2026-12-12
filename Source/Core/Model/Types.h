@@ -94,6 +94,11 @@ struct Note
     float attackSpeed = 0.0f; // -1 (slower, softer attack) .. +1 (faster, harder attack); 0 = unchanged
     bool muted = false;
 
+    /** True once the user has set this note's pitch centre directly (drag, typed value, keyboard step).
+        Automatic pitch correction leaves such notes alone unless asked to include them, and never sets the
+        flag itself. Cleared when the pitch centre is reset. Not an edit parameter: isEdited() ignores it. */
+    bool pitchEditedByHand = false;
+
     double srcDuration() const { return srcEnd - srcStart; }
     double duration() const { return end - start; }
 
