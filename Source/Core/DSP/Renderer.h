@@ -34,6 +34,14 @@ struct RenderRequest
         source audio belongs to a note that has been moved / stretched / deleted elsewhere.
       - shouldCancel is polled regularly; when it returns true the function returns false and out is undefined.
     Thread-safe, blocking.
+
+    Notes on the implementation (Renderer.cpp):
+      - Output samples sit on the grid k / sampleRate of the timeline; startTime is rounded to it.
+      - "Moved / stretched" is read from the notes: a note whose time map is not the identity silences its
+        source slice wherever no note covers it. A deleted note leaves no trace in the note list, so its
+        audio plays in place again; to silence it, keep the note and set muted.
+      - Inside a stretched note the audio follows noteSrcTimeAt at the note's ends and at its time handles;
+        between them transients are kept at original speed and the rest takes up the difference.
 */
 bool renderTrack (const RenderRequest&, std::vector<std::vector<float>>& out, const std::function<bool()>& shouldCancel = {});
 } // namespace vm
