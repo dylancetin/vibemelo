@@ -328,6 +328,62 @@ inline double envelopeErrorDb (const Harmonics& h, double formantSemis)
     return std::sqrt (e / double (d.size()));
 }
 
+inline void fft (std::vector<std::complex<double>>& a)
+{
+    const std::size_t n = a.size();
+    for (std::size_t i = 1, j = 0; i < n; ++i)
+    {
+        std::size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap (a[i], a[j]);
+    }
+    for (std::size_t len = 2; len <= n; len <<= 1)
+    {
+        const std::complex<double> wl = std::polar (1.0, -2.0 * pi / double (len));
+        for (std::size_t i = 0; i < n; i += len)
+        {
+            std::complex<double> w (1.0, 0.0);
+            for (std::size_t k = 0; k < len / 2; ++k)
+            {
+                const auto u = a[i + k], v = a[i + k + len / 2] * w;
+                a[i + k] = u + v;
+                a[i + k + len / 2] = u - v;
+                w *= wl;
+            }
+        }
+    }
+}
+
+/** Log-spectral distance in dB between two signals over [t0, t1): RMS over frames (2048-point Hann,
+    hop 512) and bins up to maxHz of the difference of the dB magnitudes, each floored 60 dB below the
+    frame's peak. Sensitive to both a wrong envelope and noise between the harmonics. */
+inline double logSpectralDistance (const std::vector<float>& x, const std::vector<float>& y, double fs, double t0, double t1, double maxHz = 5000.0)
+{
+    constexpr std::size_t size = 2048, hop = 512;
+    const auto bins = (std::size_t) (maxHz / fs * double (size));
+    const auto spectrum = [&] (const std::vector<float>& s, std::size_t at)
+    {
+        std::vector<std::complex<double>> a (size);
+        for (std::size_t i = 0; i < size; ++i) a[i] = double (s[at + i]) * (0.5 - 0.5 * std::cos (2.0 * pi * double (i) / double (size)));
+        fft (a);
+        std::vector<double> db (bins);
+        double peak = 1.0e-12;
+        for (std::size_t i = 0; i < bins; ++i) peak = std::max (peak, std::abs (a[i]));
+        for (std::size_t i = 0; i < bins; ++i) db[i] = 20.0 * std::log10 (std::max (std::abs (a[i]), peak * 1.0e-3));
+        return db;
+    };
+    double sum = 0.0;
+    std::size_t count = 0;
+    for (auto at = (std::size_t) (t0 * fs); at + size <= std::min ({ x.size(), y.size(), (std::size_t) (t1 * fs) }); at += hop)
+    {
+        const auto a = spectrum (x, at), b = spectrum (y, at);
+        for (std::size_t i = 1; i < bins; ++i) sum += (a[i] - b[i]) * (a[i] - b[i]);
+        count += bins - 1;
+    }
+    return count > 0 ? std::sqrt (sum / double (count)) : 0.0;
+}
+
 /** Formant shift in semitones that best explains the measured harmonic amplitudes. */
 inline double estimateFormantShift (const Harmonics& h)
 {

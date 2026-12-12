@@ -565,14 +565,15 @@ namespace
         c.s1 = gl.s1;
 
         // Where the chain meets untouched audio in the middle of voiced sound, its pitch and formant shift
-        // start (end) at zero. At a consonant or a pause there is nothing to keep continuous.
+        // start (end) at zero. At a consonant, a pause or the very first periods of a vowel there is nothing
+        // to keep continuous, and a ramp would be heard as a scoop.
         const auto voicedAt = [&] (double s)
         {
             const std::size_t iv = p.intervalAt (s);
             return p.markKind[iv] == MarkKind::Voiced && p.markKind[iv + 1] == MarkKind::Voiced;
         };
-        c.entryRamp = c.entryCont && voicedAt (c.s0 - 0.003 * plan.fs);
-        c.exitRamp = c.exitCont && voicedAt (c.s1 + 0.003 * plan.fs);
+        c.entryRamp = c.entryCont && voicedAt (c.s0 - 0.003 * plan.fs) && voicedAt (c.s0 - 0.040 * plan.fs);
+        c.exitRamp = c.exitCont && voicedAt (c.s1 + 0.003 * plan.fs) && voicedAt (c.s1 + 0.040 * plan.fs);
 
         // Output period at u: the source period there, divided by the pitch ratio where the source is voiced.
         const auto step = [&] (double u)

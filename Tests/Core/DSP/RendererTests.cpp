@@ -94,6 +94,41 @@ VM_TEST ("pitch shifts land on the target pitch and keep the formants")
     }
 }
 
+VM_TEST ("shifted vibrato voice is close to one synthesised at the target pitch")
+{
+    // A note with vibrato and a slow rise, shifted, against the same note synthesised directly at the
+    // shifted pitch. Unlike a steady tone, grains from different periods differ here, so this shows how
+    // clean the overlap-add is. The floor of the measure: the reference against itself 2 ms later.
+    const auto scene = [] (double shift)
+    {
+        Scene sc;
+        sc.dur = 1.6;
+        Part p;
+        p.t0 = 0.3;
+        p.t1 = 1.3;
+        p.midi = [shift] (double t) { return 57.0 + shift + 0.4 * (t - 0.8) + 0.5 * std::sin (2.0 * pi * 5.5 * (t - 0.3)); };
+        sc.parts = { p };
+        return sc;
+    };
+    auto f = makeFixture (scene (0.0));
+    f.notes = { makeNote (1, 0.3, 1.3, 57.0f) };
+    std::printf ("    shift   log-spectral distance (0..5 kHz)   floor   level vs reference\n");
+    for (const float shift : { -7.0f, -3.0f, 3.0f, 7.0f })
+    {
+        f.notes[0].pitchShift = shift;
+        const auto out = f.render (0.0, 1.6)[0];
+        const auto ref = renderScene (scene (shift));
+        std::vector<float> later (ref.size(), 0.0f);
+        std::copy (ref.begin(), ref.end() - 88, later.begin() + 88);
+        const double lsd = logSpectralDistance (out, ref, fs, 0.4, 1.2), floorLsd = logSpectralDistance (later, ref, fs, 0.4, 1.2);
+        const double level = 20.0 * std::log10 (rmsOf (out, fs, 0.4, 1.2) / rmsOf (ref, fs, 0.4, 1.2));
+        std::printf ("    %+5.1f   %5.2f dB                              %4.2f dB  %+.2f dB\n", double (shift), lsd, floorLsd, level);
+        CHECK (lsd < 6.0);
+        // (the renderer keeps the level of the source; the reference's own level depends on its pitch)
+        CHECK (std::abs (level) < 4.0);
+    }
+}
+
 VM_TEST ("formant shift moves the envelope and leaves the pitch")
 {
     for (const float shift : { -4.0f, 3.0f })
