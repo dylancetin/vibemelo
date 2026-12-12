@@ -170,6 +170,7 @@ namespace
     {
         int rFirst = 0, rLast = 0;
         bool entryCont = false, exitCont = false; // meets audio playing in place, continuous in the source
+        bool entryRamp = false, exitRamp = false; // ... and voiced there: pitch and formants must not step
         bool built = false;
         std::vector<ChainNote> notes;
         std::vector<double> um; // synthesis marks, local samples
@@ -519,13 +520,13 @@ namespace
             }
         }
         const double ramp = std::min (kEdgeRamp * plan.fs, 0.5 * (c.d1 - c.d0));
-        if (c.entryCont)
+        if (c.entryRamp)
         {
             const double x = smooth01 ((u - c.d0) / ramp);
             rho *= x;
             lam *= x;
         }
-        if (c.exitCont)
+        if (c.exitRamp)
         {
             const double x = smooth01 ((c.d1 - u) / ramp);
             rho *= x;
@@ -560,6 +561,16 @@ namespace
         c.s0 = gf.s0;
         c.d1 = gl.d1;
         c.s1 = gl.s1;
+
+        // Where the chain meets untouched audio in the middle of voiced sound, its pitch and formant shift
+        // start (end) at zero. At a consonant or a pause there is nothing to keep continuous.
+        const auto voicedAt = [&] (double s)
+        {
+            const std::size_t iv = p.intervalAt (s);
+            return p.markKind[iv] == MarkKind::Voiced && p.markKind[iv + 1] == MarkKind::Voiced;
+        };
+        c.entryRamp = c.entryCont && voicedAt (c.s0 - 0.003 * plan.fs);
+        c.exitRamp = c.exitCont && voicedAt (c.s1 + 0.003 * plan.fs);
 
         // Output period at u: the source period there, divided by the pitch ratio where the source is voiced.
         const auto step = [&] (double u)
