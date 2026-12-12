@@ -81,6 +81,7 @@ void TimeRuler::paint (juce::Graphics& g)
     int labelEvery = grid.barStep;
     while (barPx * double (labelEvery) < 52.0 && labelEvery < 65536) labelEvery *= 2;
     const bool beatLabels = beatPx >= 46.0;
+    const bool subLabels = grid.subdivisions && beatPx * snapGrid (ctx).lengthInBeats() / (4.0 / std::max (1, edit::signatureAtBar (ctx.session.document().tempo, 0).denominator)) >= 90.0;
     const auto& tempo = ctx.session.document().tempo;
 
     g.setFont (theme::font (11.5f));
@@ -113,6 +114,12 @@ void TimeRuler::paint (juce::Graphics& g)
         {
             g.setColour (theme::textFaint.withAlpha (0.5f));
             g.fillRect (juce::Rectangle<float> (x, h - 4.0f, 1.0f, 4.0f));
+            if (subLabels)
+            {
+                g.setColour (theme::textFaint.withAlpha (0.8f));
+                g.drawText (juce::String (edit::formatBarBeat (tempo, line.seconds)), juce::Rectangle<float> (x + 5.0f, 1.0f, 80.0f, h * 0.55f),
+                            juce::Justification::centredLeft, false);
+            }
         }
     }
 
@@ -314,14 +321,14 @@ void SnapButton::paint (juce::Graphics& g)
     const auto mode = pitchSnapMode (ctx);
     const bool on = mode != edit::PitchSnap::Off;
     const juce::String text = mode == edit::PitchSnap::Off ? "Free" : mode == edit::PitchSnap::Semitone ? "Semi" : mode == edit::PitchSnap::Scale ? "Scale" : "Chord";
-    auto r = getLocalBounds().toFloat().reduced (5.0f, 3.5f);
+    auto r = getLocalBounds().toFloat().reduced (4.0f, 3.5f);
     g.setColour (isMouseOver() ? theme::controlHover : theme::control);
     g.fillRoundedRectangle (r, theme::corner);
     g.setColour (on ? theme::accent : theme::textDim);
-    g.setFont (theme::font (11.5f, true));
-    g.drawText (text, r.withTrimmedLeft (7.0f).withTrimmedRight (14.0f), juce::Justification::centredLeft, false);
+    g.setFont (theme::font (11.0f, true));
+    g.drawText (text, r.withTrimmedLeft (6.0f).withTrimmedRight (13.0f), juce::Justification::centredLeft, false);
     juce::Path chevron;
-    const float cx = r.getRight() - 9.0f, cy = r.getCentreY();
+    const float cx = r.getRight() - 8.0f, cy = r.getCentreY();
     chevron.startNewSubPath (cx - 3.0f, cy - 1.5f);
     chevron.lineTo (cx, cy + 1.5f);
     chevron.lineTo (cx + 3.0f, cy - 1.5f);

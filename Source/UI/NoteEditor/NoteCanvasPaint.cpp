@@ -372,7 +372,10 @@ void NoteCanvas::paintOverlays (juce::Graphics& g, juce::Rectangle<int> clip, co
             const bool hot = hover.zone == Zone::Separation && hover.sepLeft == n.id;
             const bool dragged = drag.kind == DragKind::Separation && drag.hit.sepLeft == n.id;
             const float reach = band + 3.0f;
-            g.setColour (hot || dragged ? theme::separation : theme::separation.withAlpha (tool == Tool::Separation ? 0.7f : 0.4f));
+            // zoomed far out the boundaries would turn into a fence: let them fade unless they are what is being edited
+            const float zoomFade = tool == Tool::Separation ? 1.0f : juce::jlimit (0.0f, 1.0f, float ((v.pixelsPerSecond - 24.0) / 60.0));
+            if (zoomFade <= 0.0f && ! hot && ! dragged) continue;
+            g.setColour (hot || dragged ? theme::separation : theme::separation.withAlpha ((tool == Tool::Separation ? 0.7f : 0.4f) * zoomFade));
             g.fillRect (juce::Rectangle<float> (x1 - (hot || dragged ? 1.0f : 0.5f), std::min (yc, yn) - reach, hot || dragged ? 2.0f : 1.0f,
                                                 std::abs (yn - yc) + reach * 2.0f));
         }
@@ -391,22 +394,23 @@ void NoteCanvas::paintOverlays (juce::Graphics& g, juce::Rectangle<int> clip, co
 
         if (x1 - x0 < 8.0f) continue;
 
-        if (tool == Tool::Formant && n.kind == NoteKind::Pitched)
+        const bool emphasised = hover.id == n.id || ctx.session.isSelected (n.id);
+        if (tool == Tool::Formant && n.kind == NoteKind::Pitched && (n.formantShift != 0.0f || emphasised))
         {
             // where the formants sit relative to the note
             const auto fy = (float) v.yForPitch (double (activePitches[(std::size_t) i]) + double (n.formantShift));
-            g.setColour (theme::warn.withAlpha (n.formantShift != 0.0f ? 0.95f : 0.5f));
+            g.setColour (theme::warn.withAlpha (n.formantShift != 0.0f ? 0.95f : 0.6f));
             g.fillRoundedRectangle (x0 + 2.0f, fy - 1.5f, x1 - x0 - 4.0f, 3.0f, 1.5f);
         }
-        else if (tool == Tool::Fade)
+        else if (tool == Tool::Fade && (n.fadeIn > 0.0f || n.fadeOut > 0.0f || emphasised))
         {
-            g.setColour (theme::text.withAlpha (0.85f));
             const auto fi = (float) v.xForTime (n.start + double (n.fadeIn)), fo = (float) v.xForTime (n.end - double (n.fadeOut));
-            g.fillEllipse (fi - 3.0f, yc - band - 3.0f, 6.0f, 6.0f);
-            g.fillEllipse (fo - 3.0f, yc - band - 3.0f, 6.0f, 6.0f);
-            g.setColour (theme::text.withAlpha (0.35f));
+            g.setColour (theme::text.withAlpha (0.4f));
             if (n.fadeIn > 0.0f) g.drawLine (x0, yc, fi, yc - band, 1.0f);
             if (n.fadeOut > 0.0f) g.drawLine (fo, yc - band, x1, yc, 1.0f);
+            g.setColour (theme::text.withAlpha (0.9f));
+            g.fillEllipse (fi - 3.0f, yc - band - 3.0f, 6.0f, 6.0f);
+            g.fillEllipse (fo - 3.0f, yc - band - 3.0f, 6.0f, 6.0f);
         }
         else if (tool == Tool::AttackSpeed && n.attackSpeed != 0.0f)
         {
@@ -445,7 +449,7 @@ void NoteCanvas::paintReadout (juce::Graphics& g)
 
 juce::Rectangle<int> NoteCanvas::statusBounds() const
 {
-    return juce::Rectangle<int> (0, 0, 380, 120).withCentre (getLocalBounds().getCentre());
+    return juce::Rectangle<int> (0, 0, 380, 104).withCentre (getLocalBounds().getCentre());
 }
 
 void NoteCanvas::paintStatus (juce::Graphics& g)

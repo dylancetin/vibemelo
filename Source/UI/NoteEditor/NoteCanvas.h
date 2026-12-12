@@ -117,7 +117,8 @@ private:
     void finishDrag (bool cancel);
     void setReadout (const juce::String&, juce::Point<float> near);
     void showContextMenu (const Hit&);
-    void doubleClickNote (const Hit&, juce::Point<float>, const juce::ModifierKeys&);
+    /** What a double-click on a note does with the given tool. */
+    void doubleClickNote (const Hit&, juce::Point<float>, Tool);
     void stepSelection (int direction);
     void nudge (int steps, bool octave);
     void audition (NoteId);

@@ -785,13 +785,12 @@ void NoteCanvas::mouseDoubleClick (const juce::MouseEvent& e)
     if (e.mods.isPopupMenu()) return;
     if (ctx.view.tool == Tool::Zoom) { ctx.commands.perform (Command::ZoomToFit); return; }
     const auto hit = hitTest (e.position);
-    if (hit.id != 0) doubleClickNote (hit, e.position, e.mods);
+    if (hit.id != 0) doubleClickNote (hit, e.position, ctx.view.tool);
 }
 
-void NoteCanvas::doubleClickNote (const Hit& hit, juce::Point<float> pos, const juce::ModifierKeys&)
+void NoteCanvas::doubleClickNote (const Hit& hit, juce::Point<float> pos, Tool tool)
 {
     const auto trackId = ctx.session.activeTrackId();
-    const auto tool = ctx.view.tool;
     const double time = ctx.view.timeForX (pos.x);
     const auto id = hit.id;
     auto ids = ctx.selectedNotes();
@@ -1016,14 +1015,10 @@ void NoteCanvas::showContextMenu (const Hit& hit)
         auto& self = *safe;
         if (result >= kSplitHere)
         {
-            // reuse the double-click actions of the tools that own them
-            const auto tool = self.ctx.view.tool;
-            self.ctx.view.tool = result == kSplitHere ? Tool::Separation : Tool::Pitch;
+            // the double-click actions of the tools that own them
             auto h = hit;
             h.zone = Zone::Body;
-            self.doubleClickNote (h, pos, {});
-            self.ctx.view.tool = tool;
-            self.hover = self.hitTest (self.getMouseXYRelative().toFloat());
+            self.doubleClickNote (h, pos, result == kSplitHere ? Tool::Separation : Tool::Pitch);
         }
         else if (result >= kToolBase) self.ctx.view.setTool (Tool (result - kToolBase));
         else if (result >= kCommandBase) self.ctx.commands.perform (Command (result - kCommandBase));
