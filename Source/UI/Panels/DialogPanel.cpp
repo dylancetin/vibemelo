@@ -62,6 +62,7 @@ DialogPanel::DialogPanel (AppContext& c, juce::String t) : ctx (c), engine (c.en
 {
     setOpaque (false);
     setWantsKeyboardFocus (true);
+    setFocusContainerType (FocusContainerType::keyboardFocusContainer); // Tab stays inside the panel
     setAlwaysOnTop (true);
     addChildComponent (okButton);
     addChildComponent (cancelButton);

@@ -124,6 +124,7 @@ void stylePrimary (juce::TextButton& b)
 ValueField::ValueField()
 {
     setRepaintsOnMouseActivity (false);
+    setWantsKeyboardFocus (true); // so that keys pressed after using a field reach the panel it is in
     parse = [] (const juce::String& s, double& v) { return text::parseNumber (s, v); };
     format = [] (double v) { return text::number (v, 2); };
 }
@@ -172,6 +173,11 @@ void ValueField::paint (juce::Graphics& g)
     const auto r = getLocalBounds().toFloat();
     if (editable || draggable) paintFieldBackground (g, r, hover && usable, dragging, isEnabled());
     if (isBeingEdited()) return;
+    if (hasKeyboardFocus (false) && usable && editable && ! juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())
+    {
+        g.setColour (theme::accentDeep);
+        g.drawRoundedRectangle (r.reduced (0.5f), theme::corner - 1.0f, 1.0f);
+    }
     g.setFont (theme::font (12.5f));
     g.setColour (! isEnabled() || state == State::None ? theme::textFaint : state == State::Mixed ? theme::textDim : theme::text);
     g.drawText (state == State::None ? juce::String::fromUTF8 ("\xe2\x80\x93") : shown, getLocalBounds().reduced (7, 0), justification, true);
@@ -224,6 +230,19 @@ void ValueField::mouseUp (const juce::MouseEvent& e)
     else if (editable && e.mouseWasClicked() && getLocalBounds().contains (e.getPosition()))
         beginTextEdit();
 }
+
+bool ValueField::keyPressed (const juce::KeyPress& k)
+{
+    if (k == juce::KeyPress::returnKey && editable && isEnabled() && state != State::None && ! isBeingEdited())
+    {
+        beginTextEdit();
+        return true;
+    }
+    return false;
+}
+
+void ValueField::focusGained (FocusChangeType) { repaint(); }
+void ValueField::focusLost (FocusChangeType) { repaint(); }
 
 void ValueField::beginTextEdit()
 {

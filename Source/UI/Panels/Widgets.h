@@ -68,6 +68,9 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
+    bool keyPressed (const juce::KeyPress&) override; // Return starts typing
+    void focusGained (FocusChangeType) override;
+    void focusLost (FocusChangeType) override;
     void enablementChanged() override { repaint(); }
 
 private:
