@@ -43,7 +43,7 @@ std::string noteName (int midiNote, const Scale& key);
 /** Same without a key: sharps or flats as given. */
 std::string noteName (int midiNote, Accidentals = Accidentals::Sharps);
 
-/** "D Minor", "F# Lydian": tonic (spelled for the key) and scale name. */
+/** "D Minor", "F# Dorian": tonic (spelled for the key) and scale name. */
 std::string keyName (const Scale&);
 
 /** "+9 ct", "-23 ct", "0 ct" (rounded to whole cents). */

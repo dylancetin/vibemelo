@@ -318,7 +318,8 @@ std::string formatChord (const ChordEvent& e, const Scale* key, ChordNotation no
     std::string quality = formatChordQuality (spec);
     std::string root = name (e.root);
 
-    if (notation == ChordNotation::LowercaseMinor && ! quality.empty() && quality[0] == 'm' && quality.compare (0, 4, "mMaj") != 0)
+    if (notation == ChordNotation::LowercaseMinor && spec.third == ChordSpec::Third::Minor && ! quality.empty() && quality[0] == 'm'
+        && quality.compare (0, 4, "mMaj") != 0)
     {
         root[0] = char (std::tolower ((unsigned char) root[0]));
         quality = "-" + quality.substr (1);
