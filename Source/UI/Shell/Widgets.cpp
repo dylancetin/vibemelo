@@ -78,9 +78,14 @@ void IconButton::paintButton (juce::Graphics& g, bool highlighted, bool down)
     const bool on = getToggleState();
     const bool enabled = isEnabled();
 
-    if (enabled && (down || highlighted || on || filled))
+    if (primary && enabled)
     {
-        if (on && ! down) g.setColour (onColour.withAlpha (highlighted ? 0.26f : 0.18f));
+        g.setColour (down ? theme::accentDeep.darker (0.15f) : (highlighted ? theme::accentDeep.brighter (0.12f) : theme::accentDeep));
+        g.fillRoundedRectangle (r, theme::corner);
+    }
+    else if (enabled && (down || highlighted || on || filled))
+    {
+        if (on && ! down) g.setColour (onColour.withAlpha (highlighted ? 0.22f : 0.13f));
         else g.setColour (down ? theme::controlActive : (highlighted ? theme::controlHover : theme::control));
         g.fillRoundedRectangle (r, theme::corner);
     }
@@ -90,7 +95,7 @@ void IconButton::paintButton (juce::Graphics& g, bool highlighted, bool down)
         g.fillRoundedRectangle (r, theme::corner);
     }
 
-    auto colour = on ? onColour : (highlighted || filled ? theme::text : theme::textDim);
+    auto colour = primary ? theme::text : (on ? onColour : (highlighted || filled ? theme::text : theme::textDim));
     if (! enabled) colour = theme::textFaint.withAlpha (0.6f);
 
     auto content = r;
@@ -190,7 +195,7 @@ void ValueField::paint (juce::Graphics& g)
         if (content.getWidth() > w + 34.0f) g.drawText (caption, content.removeFromLeft (w), juce::Justification::centredLeft, false);
     }
     g.setFont (theme::font (12.5f));
-    g.setColour (! active ? theme::textFaint : (mixed ? theme::textDim : theme::text));
+    g.setColour (! active ? theme::textFaint : (mixed ? theme::text.withAlpha (0.72f) : theme::text));
     g.drawText (active ? valueText : juce::String::fromUTF8 ("\xe2\x80\x93"), content, juce::Justification::centredRight, true);
 }
 

@@ -9,6 +9,8 @@ namespace vm::ui
 struct StandaloneBridge
 {
     std::function<void()> showAudioSettings;
+    /** Screenshot aid (standalone option --host-ui): build the editor the way it looks inside a plugin host. */
+    bool previewHostUi = false;
 };
 StandaloneBridge& standaloneBridge();
 

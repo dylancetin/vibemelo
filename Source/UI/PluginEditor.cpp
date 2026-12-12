@@ -33,7 +33,7 @@ bool usesNativeMenuBar (bool standalone)
 struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::ChangeListener
 {
     Shell (VibeMeloEditor& e, VibeMeloProcessor& p)
-        : editor (e), ctx (p.engine(), p.isStandalone()), layout (restoreState (ctx)), actions (ctx, e), menuModel (ctx, actions), topBar (ctx, actions, layout),
+        : editor (e), ctx (p.engine(), p.isStandalone() && ! standaloneBridge().previewHostUi), layout (restoreState (ctx)), actions (ctx, e), menuModel (ctx, actions), topBar (ctx, actions, layout),
           toolBar (ctx, actions, layout), trackList (ctx, actions), noteEditor (ctx), inspector (ctx), statusBar (ctx), emptyState (ctx),
           tooltips (&e, 650)
     {
@@ -261,7 +261,8 @@ void VibeMeloEditor::confirmClose (std::function<void (bool)> proceed) { shell->
 
 bool VibeMeloEditor::handleShortcut (const juce::KeyPress& key)
 {
-    if (shell == nullptr) return false;
+    // no shortcuts behind a dialog (file chooser, alert): its keys are not ours
+    if (shell == nullptr || isCurrentlyBlockedByAnotherModalComponent()) return false;
    #if ! JUCE_MAC
     if (shell->ctx.standalone && key == juce::KeyPress ('q', juce::ModifierKeys::commandModifier, 0))
     {

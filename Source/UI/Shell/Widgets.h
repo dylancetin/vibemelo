@@ -17,6 +17,8 @@ public:
     void setOnColour (juce::Colour c) { onColour = c; repaint(); }
     /** Draws a filled background even when idle (for buttons that should read as a control, not a glyph). */
     void setFilled (bool f) { filled = f; repaint(); }
+    /** The one emphasised action of a view: filled with the accent. */
+    void setPrimary (bool p) { primary = p; repaint(); }
     void setIconSize (float s) { iconSize = s; repaint(); }
     /** Width the button wants for its content at a given height. */
     int idealWidth (int height) const;
@@ -32,7 +34,7 @@ private:
     Icon icon;
     juce::String label;
     juce::Colour onColour = theme::accent;
-    bool filled = false;
+    bool filled = false, primary = false;
     float iconSize = 18.0f;
     Commands* boundCommands = nullptr;
     Command boundCommand {};

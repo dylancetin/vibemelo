@@ -320,7 +320,8 @@ private:
 TrackList::TrackList (AppContext& c, ShellActions& a) : ctx (c), actions (a)
 {
     addButton.bind (ctx.commands, Command::AddTrack);
-    addButton.setIconSize (15.0f);
+    addButton.setIconSize (14.0f);
+    addButton.setFilled (true);
     addAndMakeVisible (addButton);
 
     content = std::make_unique<Content> (*this);
@@ -359,7 +360,7 @@ void TrackList::resized()
 {
     auto r = getLocalBounds();
     auto header = r.removeFromTop (headerHeight);
-    addButton.setBounds (header.removeFromRight (34).withSizeKeepingCentre (24, 24));
+    addButton.setBounds (header.removeFromRight (34).withSizeKeepingCentre (22, 22));
     viewport.setBounds (r);
     updateContentSize();
 }

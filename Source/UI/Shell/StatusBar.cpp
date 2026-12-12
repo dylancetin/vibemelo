@@ -87,21 +87,27 @@ void StatusBar::paint (juce::Graphics& g)
     const auto font = theme::font (11.5f);
     g.setFont (font);
 
+    int drawn = 0;
     const auto segment = [&] (const juce::String& text, juce::Colour colour)
     {
         if (text.isEmpty()) return;
         const int w = int (std::ceil (VmLookAndFeel::textWidth (font, text)));
         if (w + 40 > r.getWidth()) return;
+        if (drawn > 0)
+        {
+            const auto gap = r.removeFromRight (21);
+            g.setColour (theme::outline.brighter (0.15f));
+            g.fillRect (gap.getCentreX(), gap.getY() + 7, 1, gap.getHeight() - 14);
+        }
         g.setColour (colour);
         g.drawText (text, r.removeFromRight (w), juce::Justification::centredRight, false);
-        const auto gap = r.removeFromRight (21);
-        g.setColour (theme::outline.brighter (0.15f));
-        g.fillRect (gap.getCentreX(), gap.getY() + 7, 1, gap.getHeight() - 14);
+        ++drawn;
     };
     segment (format, theme::textFaint);
     segment (selection, theme::textDim);
     segment (activity, activityBusy ? theme::accent : theme::textFaint);
 
+    r.removeFromRight (16);
     const bool showingMessage = message.isNotEmpty();
     g.setColour (showingMessage ? theme::text : theme::textFaint);
     g.drawText (showingMessage ? message : hint, r, juce::Justification::centredLeft, true);
@@ -115,6 +121,7 @@ EmptyState::EmptyState (AppContext& c) : ctx (c)
     if (ctx.standalone)
     {
         action.setIcon (Icon::Import);
+        action.setPrimary (true);
         action.setText ("Import Audio");
         action.onClick = [this] { ctx.commands.perform (Command::ImportAudio); };
     }

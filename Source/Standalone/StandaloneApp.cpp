@@ -6,7 +6,8 @@
 // Files: a command line argument or a file-open event of the operating system opens a project (.vibemelo) or
 // imports an audio file.
 // Test hooks (scripts/linux/shot.sh): VIBEMELO_OPEN=<file> opens that file at startup; VIBEMELO_WINDOW_SIZE=WxH
-// puts the window at 0,0 with exactly that size; VIBEMELO_UI_SCALE=<factor> sets the global UI scale.
+// puts the window at 0,0 with exactly that size. Options --ui-scale=<factor> (global UI scale, to check high-DPI
+// rendering) and --host-ui (lay the editor out as it appears inside a plugin host, with the transfer button).
 #include "Plugin/PluginProcessor.h"
 #include "UI/PluginEditor.h"
 #include "UI/Shell/ShellActions.h"
@@ -104,8 +105,16 @@ public:
 
     void initialise (const juce::String&) override
     {
-        const auto scale = juce::SystemStats::getEnvironmentVariable ("VIBEMELO_UI_SCALE", {}).getFloatValue();
-        if (scale >= 0.5f && scale <= 4.0f) juce::Desktop::getInstance().setGlobalScaleFactor (scale);
+        for (const auto& argument : getCommandLineParameterArray())
+        {
+            if (argument.startsWith ("--ui-scale="))
+            {
+                const auto scale = argument.fromFirstOccurrenceOf ("=", false, false).getFloatValue();
+                if (scale >= 0.5f && scale <= 4.0f) juce::Desktop::getInstance().setGlobalScaleFactor (scale);
+            }
+            else if (argument == "--host-ui")
+                vm::ui::standaloneBridge().previewHostUi = true;
+        }
 
         juce::PropertiesFile::Options options;
         options.applicationName = getApplicationName();
