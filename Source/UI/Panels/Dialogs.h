@@ -1,4 +1,4 @@
-// PLACEHOLDER. Entry points of the macro dialogs and editors. Each opens a non-modal popup or callout owned by
+// Entry points of the macro dialogs and editors. Each opens a non-modal popup or callout owned by
 // itself (no modal loops), anchored to the given component (may be null: centre over the editor).
 #pragma once
 #include "UI/AppContext.h"
