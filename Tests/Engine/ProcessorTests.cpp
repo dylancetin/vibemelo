@@ -1,0 +1,624 @@
+// Tests of VibeMeloProcessor: playback, mix, cycle, audition, transfer through a simulated host, plugin state,
+// and a check that the audio path does not allocate.
+#include "EngineTestKit.h"
+#include "Plugin/PluginProcessor.h"
+#include <atomic>
+#include <cstdlib>
+#include <new>
+
+using namespace vm;
+using namespace vmtest;
+
+// The test binary has no GUI; PluginEditorFactory.cpp is not part of it.
+juce::AudioProcessorEditor* VibeMeloProcessor::createEditor() { return nullptr; }
+
+// ---- allocation counting: every operator new / delete on a thread that has switched it on is counted ----
+namespace
+{
+thread_local bool countAllocations = false;
+std::atomic<int> allocationCount { 0 };
+}
+void* operator new (std::size_t size)
+{
+    if (countAllocations) allocationCount.fetch_add (1);
+    if (void* p = std::malloc (size != 0 ? size : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete (void* p) noexcept
+{
+    if (countAllocations && p != nullptr) allocationCount.fetch_add (1);
+    std::free (p);
+}
+void operator delete (void* p, std::size_t) noexcept
+{
+    if (countAllocations && p != nullptr) allocationCount.fetch_add (1);
+    std::free (p);
+}
+
+namespace
+{
+constexpr double rate = 44100.0;
+constexpr int blockSize = 512;
+
+struct FakePlayHead : juce::AudioPlayHead
+{
+    juce::Optional<PositionInfo> getPosition() const override { return info; }
+    PositionInfo info;
+};
+
+/** Processes one block; returns the output channels. input may be null (silence). */
+std::vector<std::vector<float>> runBlock (VibeMeloProcessor& p, int channels = 2, const std::vector<std::vector<float>>* input = nullptr)
+{
+    juce::AudioBuffer<float> buffer (channels, blockSize);
+    buffer.clear();
+    if (input != nullptr)
+        for (int c = 0; c < channels; ++c) buffer.copyFrom (c, 0, (*input)[std::size_t (c)].data(), blockSize);
+    juce::MidiBuffer midi;
+    p.processBlock (buffer, midi);
+    std::vector<std::vector<float>> out;
+    for (int c = 0; c < channels; ++c) out.emplace_back (buffer.getReadPointer (c), buffer.getReadPointer (c) + blockSize);
+    return out;
+}
+
+std::vector<float> cached (Engine& e, TrackId id, std::int64_t start, int num, int channel)
+{
+    std::vector<std::vector<float>> out;
+    e.readRenderedAudio (id, start, num, out);
+    return out[std::min (std::size_t (channel), out.size() - 1)];
+}
+
+/** The simulated host: plays `blocks` blocks from `start` (samples) feeding the signal `tag`; returns the outputs. */
+struct Host
+{
+    Host (VibeMeloProcessor& processor) : p (processor)
+    {
+        p.setPlayHead (&head);
+        head.info.setBpm (97.0);
+        head.info.setTimeSignature (juce::AudioPlayHead::TimeSignature { 3, 4 });
+    }
+    ~Host() { p.setPlayHead (nullptr); }
+
+    std::vector<std::vector<float>> block (bool playing, std::int64_t pos, int tag)
+    {
+        head.info.setIsPlaying (playing);
+        head.info.setTimeInSamples (pos);
+        head.info.setTimeInSeconds (double (pos) / rate);
+        std::vector<std::vector<float>> in (2, std::vector<float> (blockSize));
+        for (int i = 0; i < blockSize; ++i)
+        {
+            in[0][std::size_t (i)] = signalAt (tag, pos + i);
+            in[1][std::size_t (i)] = 0.5f * signalAt (tag, pos + i);
+        }
+        return runBlock (p, 2, &in);
+    }
+    void stop (std::int64_t pos)
+    {
+        for (int i = 0; i < 3; ++i) block (false, pos, 1);
+    }
+    VibeMeloProcessor& p;
+    FakePlayHead head;
+};
+} // namespace
+
+VM_TEST ("standalone playback produces the mix with gain, pan, mute and solo and advances the position")
+{
+    VibeMeloProcessor p;
+    auto& engine = p.engine();
+    p.prepareToPlay (rate, blockSize);
+    const auto a = engine.addTrack (makeAudio (3.0, rate, 1, 3), "mono");
+    const auto b = engine.addTrack (makeAudio (3.0, 48000.0, 2, 5), "stereo");
+    CHECK (settle (engine));
+    CHECK (! engine.isHosted());
+
+    // stopped: silence
+    CHECK (energy (runBlock (p)[0]) == 0.0);
+    CHECK (engine.position() == 0.0);
+
+    engine.session().perform ("Mix", [&] (Document& d)
+    {
+        d.findTrack (a)->gainDb = -6.0f;
+        d.findTrack (b)->pan = -0.5f; // right side at half level
+        return RenderRanges();
+    });
+    CHECK (engine.pendingRenderWork() == 0); // mix changes need no rendering
+    const float ga = float (dbToGain (-6.0));
+
+    engine.play();
+    CHECK (engine.isPlaying());
+    runBlock (p); // starts with a short fade in
+    std::int64_t pos = blockSize;
+    const auto expectMix = [&] (float gainA, float gainBLeft, float gainBRight, int blocks)
+    {
+        double worst = 0.0;
+        for (int k = 0; k < blocks; ++k, pos += blockSize)
+        {
+            const auto out = runBlock (p);
+            const auto ta = cached (engine, a, pos, blockSize, 0);
+            const auto bl = cached (engine, b, pos, blockSize, 0), br = cached (engine, b, pos, blockSize, 1);
+            for (std::size_t i = 0; i < std::size_t (blockSize); ++i)
+            {
+                worst = std::max (worst, double (std::abs (out[0][i] - (ta[i] * gainA + bl[i] * gainBLeft))));
+                worst = std::max (worst, double (std::abs (out[1][i] - (ta[i] * gainA + br[i] * gainBRight))));
+            }
+        }
+        return worst;
+    };
+    CHECK (expectMix (ga, 1.0f, 0.5f, 20) < 1.0e-6);
+    CHECK_NEAR (engine.position(), double (pos) / rate, 1e-9);
+    CHECK (engine.outputLevels().peakLeft > 0.05f);
+    CHECK (engine.outputLevels().peakLeft == 0.0f); // reset by the read before
+
+    // mute: after one block of gliding, the track is gone
+    engine.session().perform ("Mute", [&] (Document& d) { d.findTrack (a)->mute = true; return RenderRanges(); });
+    runBlock (p);
+    pos += blockSize;
+    CHECK (expectMix (0.0f, 1.0f, 0.5f, 5) < 1.0e-6);
+
+    // solo wins over everything else
+    engine.session().perform ("Solo", [&] (Document& d)
+    {
+        d.findTrack (a)->mute = false;
+        d.findTrack (a)->solo = true;
+        return RenderRanges();
+    });
+    runBlock (p);
+    pos += blockSize;
+    CHECK (expectMix (ga, 0.0f, 0.0f, 5) < 1.0e-6);
+    engine.session().undo();
+    engine.session().undo();
+    runBlock (p);
+    pos += blockSize;
+
+    // master level
+    engine.setMasterGainDb (-12.0f);
+    runBlock (p);
+    pos += blockSize;
+    const float master = float (dbToGain (-12.0));
+    CHECK (expectMix (ga * master, master, 0.5f * master, 3) < 1.0e-6);
+    engine.setMasterGainDb (0.0f);
+    runBlock (p);
+    pos += blockSize;
+
+    // mono bus: the average of left and right
+    {
+        const auto out = runBlock (p, 1);
+        const auto ta = cached (engine, a, pos, blockSize, 0);
+        const auto bl = cached (engine, b, pos, blockSize, 0), br = cached (engine, b, pos, blockSize, 1);
+        double worst = 0.0;
+        for (std::size_t i = 0; i < std::size_t (blockSize); ++i)
+            worst = std::max (worst, double (std::abs (out[0][i] - 0.5f * (2.0f * ta[i] * ga + bl[i] + 0.5f * br[i]))));
+        CHECK (worst < 1.0e-6);
+        pos += blockSize;
+    }
+
+    // stop: a short fade, then silence, and the position stays
+    engine.stop();
+    runBlock (p);
+    CHECK (energy (runBlock (p)[0]) == 0.0);
+    CHECK_NEAR (engine.position(), double (pos) / rate, 1e-9);
+
+    // locate, and playback stops by itself at the end of the document
+    engine.locate (2.9);
+    CHECK_NEAR (engine.position(), 2.9, 1e-12);
+    engine.play();
+    for (int i = 0; i < 20; ++i) runBlock (p);
+    CHECK (! engine.isPlaying());
+    CHECK_NEAR (engine.position(), 3.0, 1e-3);
+
+    // bus layouts
+    juce::AudioProcessor::BusesLayout layout;
+    layout.inputBuses.add (juce::AudioChannelSet::mono());
+    layout.outputBuses.add (juce::AudioChannelSet::mono());
+    CHECK (p.isBusesLayoutSupported (layout));
+    layout.inputBuses.getReference (0) = juce::AudioChannelSet::stereo();
+    CHECK (! p.isBusesLayoutSupported (layout));
+    layout.outputBuses.getReference (0) = juce::AudioChannelSet::stereo();
+    CHECK (p.isBusesLayoutSupported (layout));
+    layout.outputBuses.getReference (0) = juce::AudioChannelSet::create5point1();
+    CHECK (! p.isBusesLayoutSupported (layout));
+    p.releaseResources();
+}
+
+VM_TEST ("cycle loops the own transport")
+{
+    VibeMeloProcessor p;
+    auto& engine = p.engine();
+    p.prepareToPlay (rate, blockSize);
+    const auto a = engine.addTrack (makeAudio (3.0, rate, 1, 3), "mono");
+    CHECK (settle (engine));
+    engine.setCycleRange (0.5, 1.0);
+    engine.setCycleEnabled (true);
+    engine.locate (0.9);
+    engine.play();
+    const auto cycleFrom = (std::int64_t) std::llround (0.5 * rate), cycleTo = (std::int64_t) std::llround (1.0 * rate);
+    std::int64_t pos = (std::int64_t) std::llround (0.9 * rate);
+    int wraps = 0;
+    double worst = 0.0;
+    for (int k = 0; k < 200; ++k)
+    {
+        const auto out = runBlock (p);
+        for (int i = 0; i < blockSize; ++i)
+        {
+            if (k > 0) worst = std::max (worst, double (std::abs (out[0][std::size_t (i)] - cached (engine, a, pos, 1, 0)[0])));
+            if (++pos >= cycleTo) { pos = cycleFrom; ++wraps; }
+        }
+        CHECK (engine.position() >= 0.5 - 1e-9 && engine.position() < 1.0);
+    }
+    CHECK (wraps >= 3);
+    CHECK (worst < 1.0e-6);
+    CHECK (engine.isPlaying());
+    CHECK_NEAR (engine.position(), double (pos) / rate, 1e-9);
+}
+
+VM_TEST ("auditioning a note plays its rendered audio once")
+{
+    VibeMeloProcessor p;
+    auto& engine = p.engine();
+    p.prepareToPlay (rate, blockSize);
+    const auto a = engine.addTrack (makeAudio (3.0, rate, 1, 3), "mono");
+    CHECK (settle (engine));
+    engine.session().perform ("Mute", [&] (Document& d) { d.findTrack (a)->mute = true; return RenderRanges(); });
+    const auto note = engine.document().findTrack (a)->notes[1];
+    engine.auditionNote (a, note.id);
+
+    std::vector<float> heard;
+    for (int k = 0; k < 120; ++k)
+    {
+        const auto out = runBlock (p);
+        heard.insert (heard.end(), out[0].begin(), out[0].end());
+    }
+    const auto expected = cached (engine, a, (std::int64_t) std::llround (note.start * rate), int (std::llround (note.duration() * rate)), 0);
+    CHECK (heard.size() > expected.size() + 2000);
+    // identical in the middle (short fades at both ends), silent afterwards, transport untouched
+    double worst = 0.0;
+    for (std::size_t i = 1000; i + 1000 < expected.size(); ++i) worst = std::max (worst, double (std::abs (heard[i] - expected[i])));
+    CHECK (worst < 1.0e-6);
+    CHECK (std::abs (heard[0]) < std::abs (expected[0]) + 1.0e-6f);
+    double tail = 0.0;
+    for (std::size_t i = expected.size(); i < heard.size(); ++i) tail += std::abs (heard[i]);
+    CHECK (tail == 0.0);
+    CHECK (! engine.isPlaying() && engine.position() == 0.0);
+
+    // again: restarts; stopAudition silences it
+    engine.auditionNote (a, note.id);
+    CHECK (energy (runBlock (p)[0]) > 0.0);
+    engine.stopAudition();
+    CHECK (energy (runBlock (p)[0]) == 0.0);
+}
+
+VM_TEST ("transfer records host playback into the active track, pass by pass")
+{
+    VibeMeloProcessor p;
+    auto& engine = p.engine();
+    p.prepareToPlay (rate, blockSize);
+    Host host (p);
+    const int passBlocks = 86;
+    const std::int64_t passLength = passBlocks * blockSize;
+    const auto playPass = [&] (std::int64_t start, int tag, bool expectPassThrough)
+    {
+        double worst = 0.0;
+        for (int k = 0; k < passBlocks; ++k)
+        {
+            const auto pos = start + k * blockSize;
+            const auto out = host.block (true, pos, tag);
+            if (expectPassThrough)
+                for (int i = 0; i < blockSize; ++i)
+                    worst = std::max (worst, double (std::abs (out[0][std::size_t (i)] - signalAt (tag, pos + i))));
+            if (k % 8 == 0) engine.update();
+        }
+        host.stop (start + passLength);
+        return worst;
+    };
+
+    // not armed: nothing is recorded, the input passes through, the host's tempo is followed
+    CHECK (playPass (0, 2, true) == 0.0);
+    CHECK (settle (engine));
+    CHECK (engine.isHosted());
+    CHECK (engine.document().tracks.empty());
+    CHECK_NEAR (engine.document().tempo.tempos.front().bpm, 97.0, 1e-12);
+    CHECK (engine.document().tempo.signatures.front().numerator == 3);
+    CHECK (! engine.session().canUndo() && ! engine.isDirty()); // following the host is not an edit
+
+    // pass 1 at 1.0 s
+    engine.setTransferArmed (true);
+    const std::int64_t start1 = 44100;
+    host.block (true, start1, 11);
+    CHECK (engine.isRecording() && engine.isHostPlaying());
+    host.stop (start1 + blockSize); // a pass of one block is too short to be meant ...
+    CHECK (settle (engine));
+    CHECK (engine.document().tracks.empty()); // ... and is dropped
+    CHECK (playPass (start1, 11, true) == 0.0);   // while recording the input is heard
+    CHECK (! engine.isRecording());
+    CHECK (pumpUntil (engine, [&] { return engine.isAnalysing(); }, 2000));
+    CHECK (settle (engine));
+
+    CHECK (engine.document().tracks.size() == 1);
+    if (engine.document().tracks.size() != 1) return;
+    const auto id = engine.document().tracks[0].id;
+    const auto track = [&] () -> const Track& { return *engine.document().findTrack (id); };
+    CHECK (engine.session().activeTrackId() == id);
+    CHECK (engine.session().undoName() == "Transfer");
+    CHECK_NEAR (track().offset, 1.0, 1e-12);
+    CHECK (track().audio != nullptr && track().pitch != nullptr && ! track().notes.empty());
+    CHECK (std::int64_t (track().audio->numFrames()) == passLength && track().audio->numChannels() == 2);
+    const auto matches = [&] (std::int64_t at, std::int64_t num, int tag, std::int64_t timelineStart)
+    {
+        const auto& audio = *track().audio;
+        for (std::int64_t i = 0; i < num; ++i)
+            if (audio.channels[0][std::size_t (at + i)] != signalAt (tag, timelineStart + i)
+                || audio.channels[1][std::size_t (at + i)] != 0.5f * signalAt (tag, timelineStart + i))
+                return false;
+        return true;
+    };
+    CHECK (matches (0, passLength, 11, start1));
+    CHECK_NEAR (track().notes.front().start, 1.0, 1e-9);
+
+    // an edit on the first pass must survive the next passes
+    const auto editedId = track().notes.front().id;
+    engine.session().perform ("Edit", [&] (Document& d) { d.findTrack (id)->findNote (editedId)->pitchShift = 2.0f; return RenderRanges(); });
+
+    // pass 2 at 3.0 s extends the same track; the gap stays empty
+    const std::int64_t start2 = 3 * 44100;
+    playPass (start2, 12, true);
+    CHECK (settle (engine));
+    CHECK (engine.document().tracks.size() == 1);
+    CHECK_NEAR (track().offset, 1.0, 1e-12);
+    CHECK (std::int64_t (track().audio->numFrames()) == (start2 - start1) + passLength);
+    CHECK (matches (0, passLength, 11, start1));
+    CHECK (matches (start2 - start1, passLength, 12, start2));
+    CHECK (track().audio->channels[0][std::size_t (passLength + 100)] == 0.0f);
+    CHECK (track().findNote (editedId) != nullptr && track().findNote (editedId)->pitchShift == 2.0f);
+    const auto* extra = engine.session().trackExtra (id);
+    CHECK (extra != nullptr && extra->material.size() == 2);
+
+    // pass 3 at 0.5 s: starts before the track and overlaps pass 1, which it replaces there
+    const std::int64_t start3 = 22050;
+    playPass (start3, 13, true);
+    CHECK (settle (engine));
+    CHECK_NEAR (track().offset, 0.5, 1e-12);
+    CHECK (std::int64_t (track().audio->numFrames()) == (start2 - start3) + passLength);
+    CHECK (matches (0, passLength, 13, start3));
+    CHECK (matches (passLength, (start1 + passLength) - (start3 + passLength), 11, start3 + passLength)); // rest of pass 1
+    CHECK (matches (start2 - start3, passLength, 12, start2));
+    CHECK (track().findNote (editedId) == nullptr); // its audio was recorded over
+    extra = engine.session().trackExtra (id);
+    CHECK (extra != nullptr && extra->material.size() == 2);
+    if (extra != nullptr && extra->material.size() == 2)
+    {
+        CHECK_NEAR (extra->material[0].start, 0.0, 1e-9);
+        CHECK_NEAR (extra->material[0].end, double (start1 + passLength - start3) / rate, 1e-9);
+        CHECK_NEAR (extra->material[1].start, double (start2 - start3) / rate, 1e-9);
+    }
+    // notes are sorted, do not overlap and lie inside the audio
+    for (std::size_t i = 0; i < track().notes.size(); ++i)
+    {
+        const auto& n = track().notes[i];
+        CHECK (n.srcStart >= 0.0 && n.srcEnd <= track().audio->duration() + 1e-9 && n.end > n.start);
+        if (i > 0) CHECK (n.start >= track().notes[i - 1].end - 1e-9);
+    }
+
+    // not armed: the host hears the edited audio where material exists and its input elsewhere
+    engine.setTransferArmed (false);
+    const std::int64_t covered[2][2] = { { start3, start1 + passLength }, { start2, start2 + passLength } };
+    const std::int64_t margin = 441; // around the borders the two are crossfaded
+    double worstInside = 0.0, worstOutside = 0.0;
+    int inside = 0, outside = 0;
+    const std::int64_t from = 4410;
+    for (int k = 0; k < 400; ++k)
+    {
+        const auto pos = from + k * blockSize;
+        const auto out = host.block (true, pos, 14);
+        const auto rendered = cached (engine, id, pos, blockSize, 0);
+        for (int i = 0; i < blockSize; ++i)
+        {
+            const auto t = pos + i;
+            bool in = false, nearBorder = false;
+            for (const auto& c : covered)
+            {
+                if (t >= c[0] + margin && t < c[1] - margin) in = true;
+                if (std::abs (t - c[0]) <= margin || std::abs (t - c[1]) <= margin) nearBorder = true;
+            }
+            if (nearBorder) continue;
+            if (in) { worstInside = std::max (worstInside, double (std::abs (out[0][std::size_t (i)] - rendered[std::size_t (i)]))); ++inside; }
+            else { worstOutside = std::max (worstOutside, double (std::abs (out[0][std::size_t (i)] - signalAt (14, t)))); ++outside; }
+        }
+    }
+    host.stop (from + 400 * blockSize);
+    CHECK (inside > 100000 && outside > 50000);
+    CHECK (worstInside < 1.0e-6);
+    CHECK (worstOutside < 1.0e-6);
+    CHECK (engine.document().tracks.size() == 1 && ! engine.isAnalysing()); // nothing was recorded
+
+    // host stopped: the input passes through, and the editor can play from its own transport
+    engine.locate (1.2);
+    engine.play();
+    host.block (false, 0, 15);
+    const auto local = host.block (false, 0, 15);
+    const auto expected = cached (engine, id, (std::int64_t) std::llround (1.2 * rate) + blockSize, blockSize, 0);
+    CHECK (maxDifference (local[0], expected) < 1.0e-6);
+    CHECK (engine.isPlaying() && engine.position() > 1.2);
+    host.block (true, 0, 15); // the host starts: its transport takes over
+    CHECK (! engine.isPlaying());
+    host.stop (blockSize);
+
+    // each pass is one undo step
+    engine.session().undo();
+    CHECK_NEAR (track().offset, 1.0, 1e-12);
+    CHECK (std::int64_t (track().audio->numFrames()) == (start2 - start1) + passLength);
+    CHECK (track().findNote (editedId) != nullptr);
+    CHECK (settle (engine));
+    p.releaseResources();
+}
+
+VM_TEST ("plugin state round trip gives the same document and the same audio")
+{
+    juce::MemoryBlock state;
+    Document original;
+    std::vector<std::vector<float>> played;
+    const auto playSome = [] (VibeMeloProcessor& p)
+    {
+        std::vector<std::vector<float>> all (2);
+        p.engine().locate (0.25);
+        p.engine().play();
+        for (int k = 0; k < 60; ++k)
+        {
+            const auto out = runBlock (p);
+            all[0].insert (all[0].end(), out[0].begin(), out[0].end());
+            all[1].insert (all[1].end(), out[1].begin(), out[1].end());
+        }
+        p.engine().stop();
+        return all;
+    };
+    {
+        VibeMeloProcessor p;
+        auto& engine = p.engine();
+        p.prepareToPlay (rate, blockSize);
+        const auto a = engine.addTrack (makeAudio (2.0, rate, 1, 3), "one");
+        const auto b = engine.addTrack (makeAudio (2.5, 48000.0, 2, 5), "two", 0.25);
+        CHECK (settle (engine));
+        engine.session().perform ("Edit", [&] (Document& d)
+        {
+            auto* t = d.findTrack (a);
+            t->gainDb = -3.0f;
+            t->notes[0].pitchShift = 1.0f;
+            t->notes[1].gainDb = -2.0f;
+            d.findTrack (b)->pan = 0.3f;
+            return RenderRanges();
+        });
+        engine.session().selectAll (a);
+        engine.setMasterGainDb (-1.5f);
+        CHECK (settle (engine));
+        p.getStateInformation (state);
+        CHECK (state.getSize() > 1000);
+        CHECK (looksLikeProject (state.getData(), state.getSize()));
+        juce::MemoryBlock again;
+        p.getStateInformation (again);
+        CHECK (again == state); // saving twice gives the same bytes (and reuses the compressed audio)
+        original = engine.document();
+        played = playSome (p);
+        CHECK (energy (played[0]) > 0.0);
+    }
+    {
+        VibeMeloProcessor p;
+        auto& engine = p.engine();
+        p.prepareToPlay (rate, blockSize);
+        p.setStateInformation (state.getData(), int (state.getSize()));
+        CHECK (! engine.isAnalysing());
+        CHECK (settle (engine));
+        CHECK (sameDocuments (engine.document(), original));
+        CHECK (engine.session().selection().size() == original.tracks[0].notes.size());
+        CHECK_NEAR (engine.masterGainDb(), -1.5, 1e-6);
+        const auto again = playSome (p);
+        CHECK (maxDifference (again[0], played[0]) == 0.0);
+        CHECK (maxDifference (again[1], played[1]) == 0.0);
+
+        // garbage is ignored
+        const char junk[] = "definitely not a project";
+        p.setStateInformation (junk, int (sizeof (junk)));
+        CHECK (sameDocuments (engine.document(), original));
+    }
+}
+
+VM_TEST ("the audio path does not allocate, also while the document is edited from another thread")
+{
+    VibeMeloProcessor p;
+    auto& engine = p.engine();
+    p.prepareToPlay (rate, blockSize);
+    const auto a = engine.addTrack (makeAudio (4.0, rate, 2, 3), "one");
+    const auto b = engine.addTrack (makeAudio (4.0, rate, 1, 5), "two");
+    CHECK (settle (engine));
+    engine.setCycleRange (0.2, 3.5);
+    engine.setCycleEnabled (true);
+    engine.play();
+
+    // The "message thread" of this test: edits notes and mix, auditions, undoes, and runs update(), so that
+    // mix snapshots, cache blocks and audition requests are replaced and retired all the time.
+    std::atomic<bool> finished { false };
+    std::thread editor ([&]
+    {
+        auto& session = engine.session();
+        for (int k = 0; k < 400; ++k)
+        {
+            const auto& notes = session.document().findTrack (a)->notes;
+            const auto id = notes[std::size_t (k) % notes.size()].id;
+            if (k % 5 == 0)
+                session.perform ("Gain", [&] (Document& d) { d.findTrack (b)->gainDb = float (-(k % 7)); return RenderRanges(); });
+            else if (k % 5 == 1)
+                session.perform ("Offset", [&] (Document& d)
+                {
+                    auto* t = d.findTrack (b);
+                    const double by = (k % 2 == 0) ? 0.01 : -0.01;
+                    t->offset += by;
+                    for (auto& n : t->notes) { n.start += by; n.end += by; }
+                    return RenderRanges();
+                });
+            else if (k % 5 == 2)
+                engine.auditionNote (a, id);
+            else if (k % 5 == 3 && session.canUndo() && k % 20 == 3)
+                session.undo();
+            else
+                session.perform ("Pitch", [&] (Document& d) { d.findTrack (a)->findNote (id)->pitchShift = float (k % 12); return RenderRanges(); });
+            engine.update();
+            std::this_thread::sleep_for (std::chrono::microseconds (300));
+        }
+        finished.store (true);
+    });
+
+    juce::AudioBuffer<float> buffer (2, blockSize);
+    juce::MidiBuffer midi;
+    int blocks = 0;
+    bool finite = true;
+    while (! finished.load())
+    {
+        buffer.clear();
+        countAllocations = true;
+        p.processBlock (buffer, midi);
+        countAllocations = false;
+        ++blocks;
+        for (int i = 0; i < blockSize; ++i) finite = finite && std::isfinite (buffer.getSample (0, i));
+    }
+    editor.join();
+    CHECK (blocks > 100);
+    CHECK (finite);
+    CHECK (allocationCount.load() == 0);
+
+    // the same for the plugin path with an armed transfer (recording into preallocated chunks)
+    engine.stop();
+    CHECK (settle (engine));
+    Host host (p);
+    engine.setTransferArmed (true);
+    host.block (true, 0, 4); // also lets update() stock the recorder
+    engine.update();
+    std::atomic<bool> stopUpdating { false };
+    std::thread updater ([&]
+    {
+        while (! stopUpdating.load())
+        {
+            engine.update();
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
+    });
+    std::vector<float> in (std::size_t (blockSize), 0.1f);
+    for (int k = 1; k < 1200; ++k) // about 14 s: several recorder chunks
+    {
+        host.head.info.setIsPlaying (true);
+        host.head.info.setTimeInSamples (std::int64_t (k) * blockSize);
+        buffer.copyFrom (0, 0, in.data(), blockSize);
+        buffer.copyFrom (1, 0, in.data(), blockSize);
+        countAllocations = true;
+        p.processBlock (buffer, midi);
+        countAllocations = false;
+    }
+    host.head.info.setIsPlaying (false);
+    countAllocations = true;
+    p.processBlock (buffer, midi);
+    countAllocations = false;
+    stopUpdating.store (true);
+    updater.join();
+    CHECK (allocationCount.load() == 0);
+    CHECK (! engine.isRecording());
+    CHECK (settle (engine));
+    const auto* t = engine.document().findTrack (engine.session().activeTrackId());
+    CHECK (t != nullptr && t->audio != nullptr);
+    p.releaseResources();
+}
