@@ -24,10 +24,12 @@ namespace
     constexpr double kMaxJoinedSilence = 0.08; // silences up to this long inside a phrase do not separate notes
     constexpr float kDipDb = 6.0f;             // level dip that counts as a re-articulation
     constexpr double kDipWindow = 0.15;
+    constexpr double kMaxConsonant = 0.12;     // a piece between two dips shorter than this ...
+    constexpr float kConsonantDb = 10.0f;      // ... and this much quieter than its neighbours is no note
     constexpr float kSplitPenalty = 0.05f;     // semitone^2 * seconds a new note has to save
     constexpr float kSlopeScale = 10.0f;       // semitones / second at which a frame's weight halves
     constexpr float kMergeCentres = 0.6f;      // adjacent segments closer than this are one note
-    constexpr double kMinStable = 0.04;        // a note needs this much (nearly) steady pitch; scoops and glides have less
+    constexpr double kMinStable = 0.03;        // a note needs this much (nearly) steady pitch; scoops and glides have less
     constexpr long kMaxLookback = 1500;        // frames; bounds the DP cost (longer notes are re-joined afterwards)
 
     struct Seg
@@ -100,7 +102,7 @@ namespace
         const auto compatible = [&] (long k) // swing k with swing k - 1
         {
             const double rs = swing (k) / std::max (1.0e-6f, swing (k - 1)), rt = dt (k) / dt (k - 1);
-            return rs >= 0.4 && rs <= 2.5 && rt >= 0.4 && rt <= 2.5;
+            return rs >= 0.5 && rs <= 2.0 && rt >= 0.4 && rt <= 2.5;
         };
 
         for (long k0 = 0; k0 < numSwings;)
@@ -113,9 +115,13 @@ namespace
                 // midpoints of the swings k0..k1
                 const auto midT = [&] (long k) { return 0.5 * double (tp[(std::size_t) k] + tp[(std::size_t) k + 1]); };
                 const auto midV = [&] (long k) { return 0.5f * (y[(std::size_t) tp[(std::size_t) k]] + y[(std::size_t) tp[(std::size_t) k + 1]]); };
-                // extend a quarter cycle beyond the first / last turning point
-                const long from = std::max (0L, (long) std::floor (double (tp[(std::size_t) k0]) - 0.5 * double (tp[(std::size_t) k0 + 1] - tp[(std::size_t) k0])));
-                const long to = std::min (n - 1, (long) std::ceil (double (tp[(std::size_t) k1 + 1]) + 0.5 * double (tp[(std::size_t) k1 + 1] - tp[(std::size_t) k1])));
+                // extend a quarter cycle beyond the first / last turning point, as long as the contour stays
+                // within the vibrato's range there (it may just as well arrive from, or leave to, another note)
+                long from = tp[(std::size_t) k0], to = tp[(std::size_t) k1 + 1];
+                const long fromLimit = std::max (0L, (long) std::floor (double (from) - 0.5 * double (tp[(std::size_t) k0 + 1] - from)));
+                const long toLimit = std::min (n - 1, (long) std::ceil (double (to) + 0.5 * double (to - tp[(std::size_t) k1])));
+                while (from > fromLimit && std::abs (y[(std::size_t) from - 1] - midV (k0)) <= 0.6f * swing (k0)) --from;
+                while (to < toLimit && std::abs (y[(std::size_t) to + 1] - midV (k1)) <= 0.6f * swing (k1)) ++to;
                 long k = k0;
                 for (long i = from; i <= to; ++i)
                 {
@@ -130,6 +136,12 @@ namespace
             k0 = k1 + 1;
         }
         return z;
+    }
+
+    /** How much a frame says about a note's pitch, by its level relative to the loud part of the note. */
+    float levelWeightOf (float rms, float loud)
+    {
+        return std::sqrt (std::clamp (rms / (loud + 1.0e-12f), 0.01f, 1.0f));
     }
 
     /** Weighted prefix sums for O(1) segment cost. */
@@ -169,7 +181,7 @@ namespace
         std::vector<float> weight ((std::size_t) len, 1.0f);
         for (long i = 0; i < len; ++i)
         {
-            const float levelWeight = std::clamp (rms[(std::size_t) (s + i)] / (0.3f * loud + 1.0e-9f), 0.1f, 1.0f);
+            const float levelWeight = levelWeightOf (rms[(std::size_t) (s + i)], loud);
             weight[(std::size_t) i] = levelWeight;
             const long i0 = std::max (0L, i - 2), i1 = std::min (len - 1, i + 2);
             if (i1 == i0) continue;
@@ -180,7 +192,7 @@ namespace
         std::vector<double> steady ((std::size_t) len + 1, 0.0); // prefix sum of the slope part of the weight
         for (long i = 0; i < len; ++i)
         {
-            const float levelWeight = std::clamp (rms[(std::size_t) (s + i)] / (0.3f * loud + 1.0e-9f), 0.1f, 1.0f);
+            const float levelWeight = levelWeightOf (rms[(std::size_t) (s + i)], loud);
             steady[(std::size_t) i + 1] = steady[(std::size_t) i] + double (weight[(std::size_t) i] / levelWeight);
         }
 
@@ -237,7 +249,7 @@ namespace
             const double cA = st.mean (bounds[k - 1], bounds[k]), cB = st.mean (bounds[k], segEnd (k));
             const float mid = float (0.5 * (cA + cB));
             const bool rising = cB > cA;
-            const long reach = std::lround (0.08 / hop);
+            const long reach = std::lround (0.15 / hop);
             const long lo = std::max (bounds[k - 1] + minLen, bounds[k] - reach), hi = std::min (segEnd (k) - minLen, bounds[k] + reach);
             long bestPos = -1;
             for (long j = std::max (1L, lo); j <= hi; ++j)
@@ -282,28 +294,20 @@ float pitchCentre (const PitchTrack& pt, long first, long last)
         return v[(std::size_t) n / 2];
     }
 
-    // Weight frames by how little the slow pitch trend moves there (scoops, glides and releases count less) and
-    // by level (quiet onsets and tails count less), then take the weighted mean of the middle half of the
-    // distribution (ignores what is left of them).
+    // Vibrato is replaced by its centre line. Frames then count by how little the pitch moves there (scoops,
+    // glides and releases count less) and by level (the loud part of a note is what is heard as its pitch).
+    // The weighted mean of the middle half of the distribution ignores what is left of the outliers.
+    const std::vector<float> z = removeVibrato (smooth3 (v), pt.hopSeconds);
     const float loud = percentile (level, 0.75);
-    const long halfWin = std::max (1L, std::lround (0.085 / pt.hopSeconds));
-    std::vector<double> prefix ((std::size_t) n + 1, 0.0);
-    for (long i = 0; i < n; ++i) prefix[(std::size_t) i + 1] = prefix[(std::size_t) i] + v[(std::size_t) i];
-    std::vector<float> slow ((std::size_t) n);
-    for (long i = 0; i < n; ++i)
-    {
-        const long a = std::max (0L, i - halfWin), b = std::min (n - 1, i + halfWin);
-        slow[(std::size_t) i] = float ((prefix[(std::size_t) b + 1] - prefix[(std::size_t) a]) / double (b - a + 1));
-    }
     struct Item { float value, weight; };
     std::vector<Item> items ((std::size_t) n);
     double total = 0.0;
     for (long i = 0; i < n; ++i)
     {
         const long a = std::max (0L, i - 2), b = std::min (n - 1, i + 2);
-        const float slope = (slow[(std::size_t) b] - slow[(std::size_t) a]) / float (double (b - a) * pt.hopSeconds);
-        const float w = std::clamp (level[(std::size_t) i] / (0.3f * loud + 1.0e-9f), 0.1f, 1.0f) / (1.0f + (slope / 5.0f) * (slope / 5.0f));
-        items[(std::size_t) i] = { v[(std::size_t) i], w };
+        const float slope = (z[(std::size_t) b] - z[(std::size_t) a]) / float (double (b - a) * pt.hopSeconds);
+        const float w = std::clamp (level[(std::size_t) i] / (loud + 1.0e-12f), 0.01f, 1.0f) / (1.0f + (slope / 5.0f) * (slope / 5.0f));
+        items[(std::size_t) i] = { z[(std::size_t) i], w };
         total += w;
     }
     std::sort (items.begin(), items.end(), [] (const Item& x, const Item& y) { return x.value < y.value; });
@@ -425,6 +429,29 @@ std::vector<Note> segmentMelodic (const PitchTrack& pt, double duration, bool de
             }
             cuts.insert (cuts.begin(), a);
             cuts.push_back (b);
+
+            // A short piece far quieter than what surrounds it is a voiced consonant (m, n, l, a voiced stop), not
+            // a note: it belongs to the note it leads into.
+            const auto peakOf = [&] (std::size_t k)
+            {
+                float peak = -1.0e9f;
+                for (long i = cuts[k]; i < cuts[k + 1]; ++i) peak = std::max (peak, env[(std::size_t) i]);
+                return peak;
+            };
+            for (std::size_t k = 0; cuts.size() > 2 && k + 1 < cuts.size();)
+            {
+                const bool hasPrev = k > 0, hasNext = k + 2 < cuts.size();
+                float around = 1.0e9f;
+                if (hasPrev) around = std::min (around, peakOf (k - 1));
+                if (hasNext) around = std::min (around, peakOf (k + 1));
+                if (cuts[k + 1] - cuts[k] < fr (kMaxConsonant) && peakOf (k) < around - kConsonantDb)
+                {
+                    cuts.erase (cuts.begin() + (long) (hasNext ? k + 1 : k));
+                    k = 0;
+                }
+                else
+                    ++k;
+            }
             for (std::size_t k = 0; k + 1 < cuts.size(); ++k)
                 segmentByPitch (p, pt.rms, cuts[k], cuts[k + 1], hop, segs);
         }

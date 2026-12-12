@@ -296,8 +296,8 @@ bool trackPitch (const std::vector<float>& mono, double sr, const AnalysisOption
         for (long i = 0; i < (long) frames; ++i)
         {
             float around = 0.0f;
-            for (long k = std::max (0L, i - 4); k <= std::min ((long) frames - 1, i + 4); ++k) around = std::max (around, pt.rms[(std::size_t) k]);
-            if (pt.rms[(std::size_t) i] < 0.2f * around) cands[(std::size_t) i].count = 0;
+            for (long k = std::max (0L, i - 3); k <= std::min ((long) frames - 1, i + 3); ++k) around = std::max (around, pt.rms[(std::size_t) k]);
+            if (pt.rms[(std::size_t) i] < 0.1f * around) cands[(std::size_t) i].count = 0;
         }
     }
 
@@ -399,14 +399,17 @@ bool trackPitch (const std::vector<float>& mono, double sr, const AnalysisOption
     {
         const float* a = x + centre - w / 2 - tau / 2;
         const float* b = a + tau;
-        double d = 0.0, e = 0.0;
+        // 1 - normalised cross-correlation of the two windows one period apart. Unlike the plain difference it
+        // does not care about the level changing from one period to the next (attacks, releases).
+        double pq = 0.0, pp = 0.0, qq = 0.0;
         for (long j = 0; j < w; j += stride)
         {
             const double p = a[j], q = b[j];
-            d += (p - q) * (p - q);
-            e += p * p + q * q;
+            pq += p * q;
+            pp += p * p;
+            qq += q * q;
         }
-        return d / (e + 1.0e-20);
+        return 1.0 - pq / (std::sqrt (pp * qq) + 1.0e-20);
     };
 
     for (std::size_t i = 0; i < frames; ++i)

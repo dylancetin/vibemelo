@@ -99,8 +99,12 @@ VM_TEST ("no octave errors on a tone with a weak fundamental or strong even part
             const auto r = analyzeAudio (s.audio());
             CHECK (r.notes.size() == 1);
             if (! r.notes.empty()) CHECK_NEAR (r.notes.front().detectedPitch, midi, 0.05);
-            for (float m : r.pitch->midi)
-                if (m > 0.0f) CHECK_NEAR (m, midi, 0.3);
+            for (std::size_t i = 0; i < r.pitch->numFrames(); ++i)
+            {
+                const double t = double (i) * r.pitch->hopSeconds;
+                const float m = r.pitch->midi[i];
+                if (m > 0.0f) CHECK_NEAR (m, midi, t > 0.13 && t < 1.07 ? 0.03 : 0.6); // the frames straddling the 10 ms fades are less exact
+            }
         }
 }
 

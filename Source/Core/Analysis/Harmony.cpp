@@ -126,8 +126,29 @@ KeyEstimate detectKey (const std::vector<const Track*>& tracks)
     static const Profile major { 6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88 };
     static const Profile minor { 6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17 };
 
+    // A whole take can sit off the 440 Hz grid. Find that offset first (circular mean of the notes' deviation
+    // from the nearest semitone); otherwise notes halfway between two pitch classes blur the profile.
+    double total = 0.0, cs = 0.0, sn = 0.0;
+    for (const auto* track : tracks)
+    {
+        if (track == nullptr) continue;
+        for (const auto& n : track->notes)
+        {
+            if (n.kind != NoteKind::Pitched || n.muted || n.pitch() <= 0.0f) continue;
+            const double d = std::max (0.0, n.duration()), phase = 2.0 * 3.14159265358979323846 * double (n.pitch());
+            cs += d * std::cos (phase);
+            sn += d * std::sin (phase);
+            total += d;
+        }
+    }
+    KeyEstimate result;
+    if (total <= 0.0) return result;
+    // only trust the offset when the notes agree on it
+    const double agreement = std::sqrt (cs * cs + sn * sn) / total;
+    const double offset = agreement > 0.3 ? std::atan2 (sn, cs) / (2.0 * 3.14159265358979323846) : 0.0; // semitones, -0.5..0.5
+    result.tuningOffsetCents = float (100.0 * offset);
+
     Profile hist {};
-    double total = 0.0;
     for (const auto* track : tracks)
     {
         if (track == nullptr) continue;
@@ -136,16 +157,12 @@ KeyEstimate detectKey (const std::vector<const Track*>& tracks)
             if (n.kind != NoteKind::Pitched || n.muted || n.pitch() <= 0.0f) continue;
             const double d = std::max (0.0, n.duration());
             // a note between two pitch classes counts for both
-            const double pitch = n.pitch(), fl = std::floor (pitch), frac = pitch - fl;
+            const double pitch = double (n.pitch()) - offset, fl = std::floor (pitch), frac = pitch - fl;
             const int pc = (((int) fl) % 12 + 12) % 12;
             hist[(std::size_t) pc] += d * (1.0 - frac);
             hist[(std::size_t) ((pc + 1) % 12)] += d * frac;
-            total += d;
         }
     }
-
-    KeyEstimate result;
-    if (total <= 0.0) return result;
 
     double best = -2.0, second = -2.0;
     int bestTonic = 0;
