@@ -52,7 +52,8 @@ file(GLOB_RECURSE VM_CLI_SOURCES    CONFIGURE_DEPENDS Source/CLI/*.cpp Source/CL
 
 set(VM_JUCE_DEFS
     JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_REPORT_APP_USAGE=0 JUCE_MODAL_LOOPS_PERMITTED=0 JUCE_STRICT_REFCOUNTEDPOINTER=1)
+    JUCE_REPORT_APP_USAGE=0 JUCE_MODAL_LOOPS_PERMITTED=0 JUCE_STRICT_REFCOUNTEDPOINTER=1
+    JUCE_USE_MP3AUDIOFORMAT=1) # MP3 import on Linux / Windows (JUCE's own decoder; macOS also reads it through CoreAudio)
 set(VM_ENGINE_JUCE_LIBS juce::juce_core juce::juce_events juce::juce_data_structures
     juce::juce_audio_basics juce::juce_audio_formats)
 
@@ -117,10 +118,13 @@ if(VIBEMELO_BUILD_TESTS)
     file(GLOB_RECURSE VM_ENGINE_TEST_SOURCES CONFIGURE_DEPENDS Tests/Engine/*.cpp)
     if(VM_ENGINE_TEST_SOURCES)
         juce_add_console_app(vm_test_engine PRODUCT_NAME "vm_test_engine")
-        target_sources(vm_test_engine PRIVATE ${VM_ENGINE_SOURCES} ${VM_ENGINE_TEST_SOURCES} Tests/TestMain.cpp)
+        # The processor is tested too, without GUI: PluginEditorFactory.cpp (createEditor) stays out, the tests stub it.
+        target_sources(vm_test_engine PRIVATE ${VM_ENGINE_SOURCES} ${VM_ENGINE_TEST_SOURCES} Tests/TestMain.cpp
+            Source/Plugin/PluginProcessor.cpp Source/Plugin/PluginProcessor.h)
         target_include_directories(vm_test_engine PRIVATE Tests)
         target_compile_definitions(vm_test_engine PRIVATE ${VM_JUCE_DEFS})
-        target_link_libraries(vm_test_engine PRIVATE vm_core ${VM_ENGINE_JUCE_LIBS} juce::juce_recommended_config_flags)
+        target_link_libraries(vm_test_engine PRIVATE vm_core ${VM_ENGINE_JUCE_LIBS} juce::juce_audio_processors_headless
+            juce::juce_recommended_config_flags)
         add_test(NAME engine COMMAND vm_test_engine)
     endif()
 endif()

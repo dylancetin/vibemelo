@@ -1,0 +1,1323 @@
+#include "Engine.h"
+#include "Core/Analysis/Analysis.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+
+namespace vm
+{
+namespace
+{
+// Track colours handed out to new tracks (ARGB), VibeMelo's own palette.
+constexpr std::uint32_t trackColours[] = { 0xffe8a33d, 0xff4fb6c8, 0xffd9668c, 0xff8ccf6a, 0xff9d86e0, 0xffe07a4e, 0xff5c9fe6, 0xffcfc556 };
+
+constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+
+int defaultRenderThreads()
+{
+    const int cores = int (std::thread::hardware_concurrency());
+    return std::clamp (cores / 2, 1, 4);
+}
+
+std::shared_ptr<const AudioData> resampled (const std::shared_ptr<const AudioData>& in, double rate)
+{
+    if (in->sampleRate == rate) return in;
+    auto out = std::make_shared<AudioData>();
+    out->sampleRate = rate;
+    const double ratio = in->sampleRate / rate;
+    const auto frames = (std::size_t) std::llround (double (in->numFrames()) / ratio);
+    for (const auto& channel : in->channels)
+    {
+        std::vector<float> padded (channel);
+        padded.resize (channel.size() + 16, 0.0f);
+        std::vector<float> dst (frames, 0.0f);
+        juce::LagrangeInterpolator interpolator;
+        const auto available = (std::size_t) (double (channel.size() + 8) / ratio);
+        interpolator.process (ratio, padded.data(), dst.data(), int (std::min (frames, available)));
+        out->channels.push_back (std::move (dst));
+    }
+    return out;
+}
+
+std::vector<TimeRange> mergedRanges (std::vector<TimeRange> ranges)
+{
+    std::sort (ranges.begin(), ranges.end(), [] (const TimeRange& a, const TimeRange& b) { return a.start < b.start; });
+    std::vector<TimeRange> out;
+    for (const auto& r : ranges)
+    {
+        if (r.isEmpty()) continue;
+        if (! out.empty() && r.start <= out.back().end + 0.001) out.back().end = std::max (out.back().end, r.end);
+        else out.push_back (r);
+    }
+    return out;
+}
+} // namespace
+
+// ---- internal types ----------------------------------------------------------------------------
+
+/** Per-track gain smoothing state. Created on the message thread, then touched by the audio thread only. */
+struct Engine::TrackMixState
+{
+    float left = 0.0f, right = 0.0f;
+    bool primed = false;
+};
+
+/** Everything the audio thread needs for mixing; immutable, replaced as a whole (see AudioEpoch). */
+struct Engine::MixSnapshot
+{
+    struct Entry
+    {
+        std::shared_ptr<TrackCache> cache;
+        std::shared_ptr<TrackMixState> state;
+        float left = 1.0f, right = 1.0f;
+    };
+    double sampleRate = 44100.0;
+    std::vector<Entry> tracks;
+    std::vector<std::pair<std::int64_t, std::int64_t>> coverage; // sorted, merged sample ranges where material exists
+    std::int64_t endSample = 0;
+};
+
+struct Engine::Audition
+{
+    std::uint64_t serial = 0;
+    std::shared_ptr<TrackCache> cache;
+    std::int64_t start = 0, end = 0;
+    float left = 1.0f, right = 1.0f;
+};
+
+/** A recorded pass being put together from the recorder's chunks (message thread). */
+struct Engine::PassAssembly
+{
+    std::int64_t start = 0;
+    double sampleRate = 0.0;
+    int channels = 0;
+    std::vector<std::vector<float>> data;
+};
+
+struct Engine::Job
+{
+    std::uint64_t id = 0;
+    JobInfo::Kind kind = JobInfo::Kind::Import;
+    juce::String name;
+    juce::File file;
+    TrackId track = 0;
+    Algorithm algorithm = Algorithm::Melodic;
+    std::atomic<int> stage { int (JobInfo::Stage::Queued) };
+    std::atomic<float> progress { 0.0f };
+    std::atomic<bool> cancel { false };
+
+    std::shared_ptr<const AudioData> audio; // what gets analysed (import: the loaded file; transfer: base + pass)
+
+    // transfer: the track's audio the pass is merged into, as it was when the job was created
+    std::shared_ptr<const AudioData> base;
+    double baseOffset = 0.0;
+    std::vector<TimeRange> baseMaterial;
+    std::shared_ptr<const AudioData> pass;
+    double passStart = 0.0; // timeline seconds
+    double newOffset = 0.0; // results of the merge
+    double sourceShift = 0.0;
+    TimeRange replaced;     // source time in the merged audio
+
+    AnalysisResult result;
+    TempoEstimate tempo;
+    juce::String error;
+};
+
+// ---- construction ------------------------------------------------------------------------------
+
+Engine::Engine() : Engine (Options()) {}
+
+Engine::Engine (const Options& options)
+    : renderer (epoch, sourceCache, options.renderThreads > 0 ? options.renderThreads : defaultRenderThreads())
+{
+    pendingLocate.store (nan);
+    theSession.engineHook = [this] (const DocumentChange& c) { documentChanged (c); };
+    rebuildSnapshot();
+    published = std::make_shared<const ProjectData> (projectData());
+    worker = std::thread ([this] { workerRun(); });
+    if (options.autoUpdate) startTimerHz (30);
+}
+
+Engine::~Engine()
+{
+    stopTimer();
+    alive->store (false);
+    exportCancel.store (true);
+    if (exportThread.joinable()) exportThread.join();
+    {
+        const std::lock_guard<std::mutex> lock (jobMutex);
+        workerQuit = true;
+        for (auto& j : activeJobs) j->cancel.store (true);
+    }
+    jobWake.notify_all();
+    if (worker.joinable()) worker.join();
+    theSession.engineHook = nullptr;
+    // the audio thread no longer runs: free what it was using
+    delete snapshot.exchange (nullptr);
+    delete audition.exchange (nullptr);
+}
+
+// ---- document changes --------------------------------------------------------------------------
+
+void Engine::documentChanged (const DocumentChange& change)
+{
+    renderer.sync (document(), change.ranges);
+    if (! isRunning() && ! change.ranges.empty())
+    {
+        // render first what the user is working on
+        double first = std::numeric_limits<double>::max();
+        bool whole = false;
+        for (const auto& r : change.ranges)
+        {
+            first = std::min (first, r.start);
+            whole = whole || r.end == std::numeric_limits<double>::max();
+        }
+        renderer.setPriorityTime (whole ? position() : std::max (0.0, first));
+    }
+    rebuildSnapshot();
+    queueMissingAnalyses();
+    if (change.kind == DocumentChange::Kind::Gesture)
+        publishedStale = true; // too frequent to copy each time; update() catches up
+    else
+    {
+        auto data = std::make_shared<const ProjectData> (projectData());
+        const std::lock_guard<std::mutex> lock (publishedMutex);
+        published = std::move (data);
+        publishedStale = false;
+    }
+}
+
+void Engine::rebuildSnapshot()
+{
+    const auto& state = theSession.state();
+    const auto& doc = state.doc;
+    const double sr = renderer.sampleRate();
+    auto snap = std::make_unique<MixSnapshot>();
+    snap->sampleRate = sr;
+    const bool anySolo = anyTrackSoloed (doc);
+    std::vector<TimeRange> covered;
+    for (const auto& t : doc.tracks)
+    {
+        MixSnapshot::Entry e;
+        e.cache = renderer.cacheFor (t.id);
+        if (e.cache == nullptr) continue;
+        auto& mixState = mixStates[t.id];
+        if (mixState == nullptr) mixState = std::make_shared<TrackMixState>();
+        e.state = mixState;
+        const auto g = trackMixGain (t, anySolo);
+        e.left = g.left;
+        e.right = g.right;
+        snap->tracks.push_back (std::move (e));
+        if (t.pitch != nullptr)
+            for (const auto& m : state.materialOnTimeline (t)) covered.push_back (m);
+    }
+    for (const auto& r : mergedRanges (std::move (covered)))
+        snap->coverage.emplace_back ((std::int64_t) std::llround (r.start * sr), (std::int64_t) std::llround (r.end * sr));
+    snap->endSample = (std::int64_t) std::ceil (doc.endTime() * sr);
+
+    for (auto it = mixStates.begin(); it != mixStates.end();)
+        it = doc.findTrack (it->first) == nullptr ? mixStates.erase (it) : std::next (it);
+
+    epoch.retire (snapshot.exchange (snap.release()));
+}
+
+void Engine::applySampleRate()
+{
+    if (! rateDirty.exchange (false)) return;
+    renderer.setSampleRate (audioRate.load());
+    rebuildSnapshot();
+}
+
+// ---- jobs --------------------------------------------------------------------------------------
+
+std::shared_ptr<Engine::Job> Engine::addJob (std::shared_ptr<Job> job)
+{
+    job->id = nextJobId++;
+    activeJobs.push_back (job);
+    {
+        const std::lock_guard<std::mutex> lock (jobMutex);
+        jobQueue.push_back (job);
+    }
+    jobWake.notify_all();
+    theSession.notify ([] (SessionListener& l) { l.analysisProgressChanged(); });
+    return job;
+}
+
+void Engine::removeJob (const std::shared_ptr<Job>& job)
+{
+    activeJobs.erase (std::remove (activeJobs.begin(), activeJobs.end(), job), activeJobs.end());
+    theSession.notify ([] (SessionListener& l) { l.analysisProgressChanged(); });
+}
+
+void Engine::queueMissingAnalyses()
+{
+    for (const auto& t : document().tracks)
+    {
+        if (t.audio == nullptr || t.pitch != nullptr || analysisCancelled.count (t.id) != 0) continue;
+        const bool covered = std::any_of (activeJobs.begin(), activeJobs.end(), [&] (const std::shared_ptr<Job>& j)
+        {
+            // (an import's audio pointer belongs to the worker until the job is done: do not look at it here)
+            if (j->track != t.id || j->cancel.load()) return false;
+            if (j->kind == JobInfo::Kind::Import) return true;
+            return (j->kind == JobInfo::Kind::Analysis || j->kind == JobInfo::Kind::Reanalysis) && j->audio == t.audio;
+        });
+        if (covered) continue;
+        auto job = std::make_shared<Job>();
+        job->kind = JobInfo::Kind::Analysis;
+        job->track = t.id;
+        job->name = juce::String::fromUTF8 (t.name.c_str());
+        job->algorithm = t.algorithm;
+        job->audio = t.audio;
+        addJob (job);
+    }
+}
+
+std::uint64_t Engine::importFile (const juce::File& file)
+{
+    auto job = std::make_shared<Job>();
+    job->kind = JobInfo::Kind::Import;
+    job->file = file;
+    job->name = file.getFileNameWithoutExtension();
+    return addJob (job)->id;
+}
+
+TrackId Engine::addTrack (std::shared_ptr<const AudioData> audio, const juce::String& name, double offset)
+{
+    TrackId id = 0;
+    theSession.performOnState ("Add Track " + name, [&] (ProjectState& s)
+    {
+        Track t;
+        t.id = id = s.doc.newId();
+        t.name = name.toStdString();
+        t.colour = trackColours[std::size_t (colourIndex++) % std::size (trackColours)];
+        t.audio = audio;
+        t.offset = offset;
+        s.doc.tracks.push_back (std::move (t));
+        return RenderRanges();
+    });
+    theSession.setActiveTrack (id);
+    return id;
+}
+
+std::uint64_t Engine::reanalyse (TrackId id, Algorithm algorithm)
+{
+    const auto* t = document().findTrack (id);
+    if (t == nullptr || t->audio == nullptr) return 0;
+    analysisCancelled.erase (id);
+    auto job = std::make_shared<Job>();
+    job->kind = JobInfo::Kind::Reanalysis;
+    job->track = id;
+    job->name = juce::String::fromUTF8 (t->name.c_str());
+    job->algorithm = algorithm;
+    job->audio = t->audio;
+    return addJob (job)->id;
+}
+
+void Engine::cancelJob (std::uint64_t jobId)
+{
+    for (auto& j : activeJobs)
+        if (j->id == jobId) j->cancel.store (true);
+}
+
+void Engine::cancelAllJobs()
+{
+    for (auto& j : activeJobs) j->cancel.store (true);
+}
+
+std::vector<JobInfo> Engine::jobs() const
+{
+    std::vector<JobInfo> out;
+    for (const auto& j : activeJobs)
+    {
+        JobInfo info;
+        info.id = j->id;
+        info.kind = j->kind;
+        info.stage = JobInfo::Stage (j->stage.load());
+        info.track = j->track;
+        info.name = j->name;
+        info.progress = j->progress.load();
+        out.push_back (info);
+    }
+    return out;
+}
+
+bool Engine::isTrackBusy (TrackId id) const
+{
+    return std::any_of (activeJobs.begin(), activeJobs.end(), [id] (const std::shared_ptr<Job>& j) { return j->track == id; });
+}
+
+void Engine::workerRun()
+{
+    for (;;)
+    {
+        std::shared_ptr<Job> job;
+        {
+            std::unique_lock<std::mutex> lock (jobMutex);
+            jobWake.wait (lock, [this] { return workerQuit || ! jobQueue.empty(); });
+            if (workerQuit) return;
+            job = jobQueue.front();
+            jobQueue.pop_front();
+        }
+        const auto post = [&] (bool finished)
+        {
+            const std::lock_guard<std::mutex> lock (jobMutex);
+            jobEvents.emplace_back (job, finished);
+        };
+        const auto cancelled = [&] { return job->cancel.load(); };
+        const ProgressFn progress = [&] (float p)
+        {
+            job->progress.store (p);
+            return ! cancelled();
+        };
+        if (cancelled())
+        {
+            post (true);
+            continue;
+        }
+
+        if (job->kind == JobInfo::Kind::Import)
+        {
+            job->stage.store (int (JobInfo::Stage::Loading));
+            juce::String error;
+            auto audio = loadAudioFile (job->file, error, progress);
+            if (audio == nullptr)
+            {
+                if (! cancelled()) job->error = error;
+                post (true);
+                continue;
+            }
+            job->audio = std::move (audio);
+            job->progress.store (0.0f);
+            post (false); // the message thread adds the track while the analysis runs
+        }
+        else if (job->kind == JobInfo::Kind::Transfer)
+        {
+            // merge the recorded pass into the track's audio: later material replaces earlier at the same place
+            job->stage.store (int (JobInfo::Stage::Loading));
+            const double sr = job->base != nullptr ? job->base->sampleRate : job->pass->sampleRate;
+            const auto pass = resampled (job->pass, sr);
+            const double newOffset = job->base != nullptr ? std::min (job->baseOffset, job->passStart) : job->passStart;
+            const auto baseAt = job->base != nullptr ? (std::int64_t) std::llround ((job->baseOffset - newOffset) * sr) : 0;
+            const auto passAt = (std::int64_t) std::llround ((job->passStart - newOffset) * sr);
+            const auto baseFrames = job->base != nullptr ? (std::int64_t) job->base->numFrames() : 0;
+            const auto passFrames = (std::int64_t) pass->numFrames();
+            const auto frames = std::max (baseAt + baseFrames, passAt + passFrames);
+            const auto channels = std::max<std::size_t> ({ 1, job->base != nullptr ? job->base->numChannels() : 0, pass->numChannels() });
+            auto merged = std::make_shared<AudioData>();
+            merged->sampleRate = sr;
+            merged->channels.assign (channels, std::vector<float> (std::size_t (frames), 0.0f));
+            for (std::size_t c = 0; c < channels; ++c)
+            {
+                if (job->base != nullptr && job->base->numChannels() > 0)
+                {
+                    const auto& src = job->base->channels[std::min (c, job->base->numChannels() - 1)];
+                    std::copy (src.begin(), src.end(), merged->channels[c].begin() + baseAt);
+                }
+                if (pass->numChannels() > 0)
+                {
+                    const auto& src = pass->channels[std::min (c, pass->numChannels() - 1)];
+                    std::copy (src.begin(), src.end(), merged->channels[c].begin() + passAt);
+                }
+            }
+            job->audio = std::move (merged);
+            job->newOffset = newOffset;
+            job->sourceShift = double (baseAt) / sr;
+            job->replaced = { double (passAt) / sr, double (passAt + passFrames) / sr };
+        }
+
+        job->stage.store (int (JobInfo::Stage::Analysing));
+        job->progress.store (0.0f);
+        if (! cancelled())
+        {
+            AnalysisOptions options;
+            options.algorithm = job->algorithm;
+            job->result = analyzeAudio (*job->audio, options, progress);
+            if (job->kind == JobInfo::Kind::Import && ! cancelled() && ! job->result.cancelled)
+                job->tempo = detectTempo (*job->audio);
+        }
+        post (true);
+    }
+}
+
+void Engine::handleJobEvents()
+{
+    std::vector<std::pair<std::shared_ptr<Job>, bool>> events;
+    {
+        const std::lock_guard<std::mutex> lock (jobMutex);
+        events.swap (jobEvents);
+    }
+    for (auto& [job, finished] : events)
+    {
+        if (std::find (activeJobs.begin(), activeJobs.end(), job) == activeJobs.end()) continue;
+        if (finished)
+        {
+            finishJob (job);
+            continue;
+        }
+        if (job->cancel.load()) continue;
+        // an import has loaded its file: show the track now, the notes follow when the analysis is done
+        theSession.performOnState ("Import " + job->name, [&] (ProjectState& s)
+        {
+            Track t;
+            t.id = s.doc.newId();
+            t.name = job->name.toStdString();
+            t.colour = trackColours[std::size_t (colourIndex++) % std::size (trackColours)];
+            t.audio = job->audio;
+            job->track = t.id; // before the session calls back, so that no second analysis gets queued
+            s.extras[t.id].sourceFile = job->file.getFullPathName();
+            s.doc.tracks.push_back (std::move (t));
+            return RenderRanges();
+        });
+        theSession.setActiveTrack (job->track);
+    }
+}
+
+void Engine::finishJob (const std::shared_ptr<Job>& job)
+{
+    const bool cancelled = job->cancel.load() || job->result.cancelled;
+    auto& j = *job;
+    if (j.kind == JobInfo::Kind::Import && j.error.isNotEmpty()) importError = j.error;
+    else if (j.kind == JobInfo::Kind::Import && ! cancelled) importError.clear();
+
+    if (cancelled || j.error.isNotEmpty())
+    {
+        const TrackId id = j.track;
+        const auto* t = document().findTrack (id);
+        if (t != nullptr && t->audio == j.audio && t->pitch == nullptr)
+        {
+            if (j.kind == JobInfo::Kind::Import)
+            {
+                // a cancelled import leaves nothing behind, also not in the undo history
+                const auto audio = j.audio;
+                theSession.amend ([&] (ProjectState& s)
+                {
+                    auto& tracks = s.doc.tracks;
+                    tracks.erase (std::remove_if (tracks.begin(), tracks.end(), [&] (const Track& x) { return x.id == id && x.audio == audio; }),
+                                  tracks.end());
+                    return RenderRanges();
+                }, true, true);
+            }
+            else if (j.kind == JobInfo::Kind::Analysis)
+                analysisCancelled.insert (id);
+        }
+    }
+    else if (j.kind == JobInfo::Kind::Import || j.kind == JobInfo::Kind::Analysis) finishAnalysis (j);
+    else if (j.kind == JobInfo::Kind::Reanalysis) finishReanalysis (j);
+    else finishTransfer (job);
+    removeJob (job);
+}
+
+void Engine::finishAnalysis (Job& j)
+{
+    const TrackId id = j.track;
+    const auto* t = document().findTrack (id);
+    if (t == nullptr || t->audio != j.audio || t->pitch != nullptr) return; // the track moved on meanwhile
+    if (j.result.pitch == nullptr)
+    {
+        analysisCancelled.insert (id);
+        return;
+    }
+    const bool firstAnalysedTrack = std::none_of (document().tracks.begin(), document().tracks.end(),
+                                                  [] (const Track& x) { return x.pitch != nullptr; });
+    // ids are assigned once so that the notes are the same objects in every undo state
+    auto notes = j.result.notes;
+    auto nextId = document().nextId;
+    for (auto& n : notes) n.id = nextId++;
+
+    theSession.amend ([&] (ProjectState& s)
+    {
+        auto* track = s.doc.findTrack (id);
+        if (track == nullptr || track->audio != j.audio || track->pitch != nullptr) return RenderRanges();
+        track->pitch = j.result.pitch;
+        track->algorithm = j.algorithm;
+        track->notes = notes;
+        for (auto& n : track->notes)
+        {
+            n.start += track->offset;
+            n.end += track->offset;
+            for (auto& h : n.timeHandles) h.dstTime += track->offset;
+        }
+        s.doc.nextId = std::max (s.doc.nextId, nextId);
+        return RenderRanges().addTrack (id);
+    }, true, true);
+
+    // The first imported file sets the musical context of a standalone project. Inside a host the host's tempo rules.
+    if (j.kind == JobInfo::Kind::Import && firstAnalysedTrack && ! isHosted())
+    {
+        const auto* track = document().findTrack (id);
+        const auto key = track != nullptr ? detectKey ({ track }) : KeyEstimate();
+        const auto tempo = j.tempo;
+        constexpr float enough = 0.5f;
+        if (key.confidence >= enough || (tempo.confidence >= enough && tempo.bpm > 0.0))
+            theSession.amend ([&] (ProjectState& s)
+            {
+                if (key.confidence >= enough) s.doc.scale = key.scale;
+                if (tempo.confidence >= enough && tempo.bpm > 0.0) s.doc.tempo.tempos = { TempoEvent { 0.0, tempo.bpm } };
+                return RenderRanges();
+            }, false, true);
+    }
+}
+
+void Engine::finishReanalysis (Job& j)
+{
+    const TrackId id = j.track;
+    const auto* t = document().findTrack (id);
+    if (t == nullptr || t->audio != j.audio || j.result.pitch == nullptr) return;
+    theSession.performOnState ("Change Algorithm", [&] (ProjectState& s)
+    {
+        auto* track = s.doc.findTrack (id);
+        track->pitch = j.result.pitch;
+        track->algorithm = j.algorithm;
+        track->notes = j.result.notes;
+        for (auto& n : track->notes)
+        {
+            n.id = s.doc.newId();
+            n.start += track->offset;
+            n.end += track->offset;
+            for (auto& h : n.timeHandles) h.dstTime += track->offset;
+        }
+        return RenderRanges().addTrack (id);
+    });
+}
+
+void Engine::finishTransfer (const std::shared_ptr<Job>& job)
+{
+    auto& j = *job;
+    const TrackId id = j.track;
+    const auto* t = document().findTrack (id);
+    if (t == nullptr) return;
+    if (t->audio != j.base || t->offset != j.baseOffset)
+    {
+        // The track changed while the pass was analysed (another pass arrived, undo, ...): merge again into
+        // what the track is now.
+        auto redo = std::make_shared<Job>();
+        redo->kind = JobInfo::Kind::Transfer;
+        redo->track = id;
+        redo->name = j.name;
+        redo->algorithm = t->algorithm;
+        redo->pass = j.pass;
+        redo->passStart = j.passStart;
+        redo->base = t->audio;
+        redo->baseOffset = t->offset;
+        if (t->audio != nullptr)
+        {
+            const auto* extra = theSession.trackExtra (id);
+            redo->baseMaterial = extra != nullptr && ! extra->material.empty() ? extra->material
+                                                                              : std::vector<TimeRange> { { 0.0, t->audio->duration() } };
+        }
+        addJob (redo);
+        return;
+    }
+    if (j.result.pitch == nullptr) return;
+
+    theSession.performOnState ("Transfer", [&] (ProjectState& s)
+    {
+        auto* track = s.doc.findTrack (id);
+        const double shift = j.sourceShift, offset = j.newOffset;
+        const auto replaced = j.replaced;
+
+        // notes of earlier material survive with their edits, unless their audio was recorded over
+        std::vector<Note> kept;
+        for (auto n : track->notes)
+        {
+            n.srcStart += shift;
+            n.srcEnd += shift;
+            for (auto& h : n.timeHandles) h.srcTime += shift;
+            if (n.srcEnd <= replaced.start || n.srcStart >= replaced.end) kept.push_back (std::move (n));
+        }
+        track->audio = j.audio;
+        track->pitch = j.result.pitch;
+        track->offset = offset;
+
+        // The whole merged audio was analysed again (simple, and the analysis of unchanged audio comes out the
+        // same); only the notes of the newly recorded stretch are taken from it.
+        std::vector<Note> fresh;
+        for (auto n : j.result.notes)
+        {
+            if (n.srcEnd <= replaced.start || n.srcStart >= replaced.end) continue;
+            double lo = n.srcStart, hi = n.srcEnd;
+            const auto keepClearOf = [&] (double a, double b)
+            {
+                if (b <= lo || a >= hi) return;
+                if ((a + b) * 0.5 < (lo + hi) * 0.5) lo = std::max (lo, b);
+                else hi = std::min (hi, a);
+            };
+            for (const auto& k : kept)
+            {
+                keepClearOf (k.srcStart, k.srcEnd);            // no source audio in two notes
+                keepClearOf (k.start - offset, k.end - offset); // no overlap on the timeline
+            }
+            if (hi - lo < 0.02) continue;
+            if (lo != n.srcStart || hi != n.srcEnd)
+            {
+                n.srcStart = lo;
+                n.srcEnd = hi;
+                n.timeHandles.clear();
+                measureNote (*j.audio, *j.result.pitch, n);
+            }
+            n.id = s.doc.newId();
+            n.start = n.srcStart + offset;
+            n.end = n.srcEnd + offset;
+            for (auto& h : n.timeHandles) h.dstTime += offset;
+            fresh.push_back (std::move (n));
+        }
+        kept.insert (kept.end(), fresh.begin(), fresh.end());
+        std::sort (kept.begin(), kept.end(), [] (const Note& a, const Note& b) { return a.start < b.start; });
+        track->notes = std::move (kept);
+
+        auto material = j.baseMaterial;
+        for (auto& m : material) { m.start += shift; m.end += shift; }
+        material.push_back (replaced);
+        s.extras[id].material = mergedRanges (std::move (material));
+        return RenderRanges().addTrack (id);
+    });
+}
+
+// ---- transfer recording (message thread side) ----------------------------------------------------
+
+void Engine::collectRecordedPasses()
+{
+    recorder.service();
+    TransferRecorder::Event e;
+    while (recorder.pop (e))
+    {
+        if (e.chunk != nullptr && e.numFrames > 0)
+        {
+            if (assembly != nullptr
+                && (assembly->sampleRate != e.sampleRate || assembly->channels != e.numChannels
+                    || e.startSample != assembly->start + (std::int64_t) assembly->data.front().size()))
+            {
+                submitPass (*assembly); // not contiguous: it is a pass of its own
+                assembly.reset();
+            }
+            if (assembly == nullptr)
+            {
+                assembly = std::make_unique<PassAssembly>();
+                assembly->start = e.startSample;
+                assembly->sampleRate = e.sampleRate;
+                assembly->channels = e.numChannels;
+                assembly->data.resize (std::size_t (e.numChannels));
+            }
+            for (int c = 0; c < e.numChannels; ++c)
+            {
+                const auto& src = e.chunk->channels[std::size_t (c)];
+                assembly->data[std::size_t (c)].insert (assembly->data[std::size_t (c)].end(), src.begin(), src.begin() + e.numFrames);
+            }
+        }
+        recorder.recycle (e.chunk);
+        if (e.endOfPass && assembly != nullptr)
+        {
+            submitPass (*assembly);
+            assembly.reset();
+        }
+    }
+}
+
+void Engine::submitPass (PassAssembly& pass)
+{
+    if (pass.data.empty() || double (pass.data.front().size()) < 0.1 * pass.sampleRate) return; // too short to be meant
+
+    TrackId id = theSession.activeTrackId();
+    if (document().findTrack (id) == nullptr)
+    {
+        // No track to record into: make one. It is added to every undo state so that a pending pass never loses its target.
+        id = document().nextId;
+        theSession.amend ([&] (ProjectState& s)
+        {
+            if (s.doc.findTrack (id) == nullptr)
+            {
+                Track t;
+                t.id = id;
+                t.name = "Transfer";
+                t.colour = trackColours[0];
+                s.doc.tracks.push_back (std::move (t));
+                s.doc.nextId = std::max (s.doc.nextId, id + 1);
+            }
+            return RenderRanges();
+        }, true, true);
+        theSession.setActiveTrack (id);
+    }
+    const auto* t = document().findTrack (id);
+    auto audio = std::make_shared<AudioData>();
+    audio->sampleRate = pass.sampleRate;
+    audio->channels = std::move (pass.data);
+
+    auto job = std::make_shared<Job>();
+    job->kind = JobInfo::Kind::Transfer;
+    job->track = id;
+    job->name = juce::String::fromUTF8 (t->name.c_str());
+    job->algorithm = t->algorithm;
+    job->pass = std::move (audio);
+    job->passStart = double (pass.start) / pass.sampleRate;
+    job->base = t->audio;
+    job->baseOffset = t->offset;
+    if (t->audio != nullptr)
+    {
+        const auto* extra = theSession.trackExtra (id);
+        job->baseMaterial = extra != nullptr && ! extra->material.empty() ? extra->material
+                                                                         : std::vector<TimeRange> { { 0.0, t->audio->duration() } };
+    }
+    addJob (job);
+}
+
+void Engine::followHostTempo()
+{
+    if (! isHosted()) return;
+    // The host's tempo and time signature are followed as ONE constant tempo for the whole timeline. Tempo
+    // changes inside the host's song are not mapped yet: the TempoMap always holds a single event here.
+    const double bpm = hostBpm.load();
+    const int num = hostSigNum.load(), den = hostSigDen.load();
+    const auto& tempo = document().tempo;
+    const bool bpmDiffers = bpm > 0.0 && (tempo.tempos.size() != 1 || tempo.tempos.front().bpm != bpm);
+    const bool sigDiffers = num > 0 && den > 0
+                            && (tempo.signatures.size() != 1 || tempo.signatures.front().numerator != num
+                                || tempo.signatures.front().denominator != den);
+    if (! bpmDiffers && ! sigDiffers) return;
+    theSession.amend ([&] (ProjectState& s)
+    {
+        if (bpmDiffers) s.doc.tempo.tempos = { TempoEvent { 0.0, bpm } };
+        if (sigDiffers) s.doc.tempo.signatures = { TimeSignatureEvent { 0, num, den } };
+        return RenderRanges();
+    }, false, false);
+}
+
+// ---- update ------------------------------------------------------------------------------------
+
+void Engine::update()
+{
+    epoch.collect();
+    applySampleRate();
+    collectRecordedPasses();
+    handleJobEvents();
+    followHostTempo();
+    if (isRunning()) renderer.setPriorityTime (position());
+
+    notifyTransport();
+
+    const int pendingNow = renderer.pendingWork();
+    const auto counterNow = renderer.renderCounter();
+    if (pendingNow != sentPending || counterNow != sentRenderCounter)
+    {
+        sentPending = pendingNow;
+        sentRenderCounter = counterNow;
+        theSession.notify ([] (SessionListener& l) { l.renderProgressChanged(); });
+    }
+
+    float jobProgress = -1.0f;
+    if (! activeJobs.empty()) jobProgress = float (activeJobs.front()->stage.load()) + activeJobs.front()->progress.load();
+    if (jobProgress != sentJobProgress)
+    {
+        sentJobProgress = jobProgress;
+        theSession.notify ([] (SessionListener& l) { l.analysisProgressChanged(); });
+    }
+
+    if (exportDone.exchange (false))
+    {
+        if (exportThread.joinable()) exportThread.join();
+        exportResult = exportThreadResult;
+        exportRunning.store (false);
+    }
+    const bool exportingNow = exportRunning.load();
+    const float exportNow = exportProgressValue.load();
+    if (exportingNow != sentExporting || (exportingNow && exportNow != sentExportProgress))
+    {
+        sentExporting = exportingNow;
+        sentExportProgress = exportNow;
+        theSession.notify ([] (SessionListener& l) { l.exportProgressChanged(); });
+    }
+
+    if (publishedStale && ! theSession.isGestureActive())
+    {
+        auto data = std::make_shared<const ProjectData> (projectData());
+        const std::lock_guard<std::mutex> lock (publishedMutex);
+        published = std::move (data);
+        publishedStale = false;
+    }
+}
+
+void Engine::notifyTransport()
+{
+    const bool p = playing.load(), hp = hostPlayingNow.load(), rec = recordingNow.load(), armed = transferArmed.load(),
+               h = hosted.load(), cyc = cycleOn.load();
+    if (p == sentPlaying && hp == sentHostPlaying && rec == sentRecording && armed == sentArmed && h == sentHosted && cyc == sentCycle)
+        return;
+    sentPlaying = p;
+    sentHostPlaying = hp;
+    sentRecording = rec;
+    sentArmed = armed;
+    sentHosted = h;
+    sentCycle = cyc;
+    theSession.notify ([] (SessionListener& l) { l.transportChanged(); });
+}
+
+// ---- transport and mix ---------------------------------------------------------------------------
+
+void Engine::play()
+{
+    if (! hostPlayingNow.load()) playing.store (true);
+}
+
+void Engine::stop() { playing.store (false); }
+
+void Engine::locate (double seconds)
+{
+    seconds = std::max (0.0, seconds);
+    pendingLocate.store (seconds);
+    if (! isRunning()) renderer.setPriorityTime (seconds);
+}
+
+double Engine::position() const noexcept
+{
+    const double pending = pendingLocate.load();
+    return std::isnan (pending) || hostPlayingNow.load() ? positionSeconds.load() : pending;
+}
+
+void Engine::setCycleEnabled (bool on) { cycleOn.store (on); }
+
+void Engine::setCycleRange (double start, double end)
+{
+    if (end < start) std::swap (start, end);
+    cycleStart.store (std::max (0.0, start));
+    cycleEnd.store (std::max (0.0, end));
+}
+
+void Engine::setMasterGainDb (float db) { masterDb.store (db); }
+
+OutputLevels Engine::outputLevels (bool reset) noexcept
+{
+    OutputLevels levels;
+    levels.peakLeft = reset ? peakLeft.exchange (0.0f) : peakLeft.load();
+    levels.peakRight = reset ? peakRight.exchange (0.0f) : peakRight.load();
+    return levels;
+}
+
+void Engine::auditionNote (TrackId trackId, NoteId noteId)
+{
+    if (const auto* t = document().findTrack (trackId))
+        if (const auto* n = t->findNote (noteId)) auditionRange (trackId, n->start, n->end);
+}
+
+void Engine::auditionRange (TrackId trackId, double startSeconds, double endSeconds)
+{
+    const auto* t = document().findTrack (trackId);
+    auto cache = renderer.cacheFor (trackId);
+    if (t == nullptr || cache == nullptr || ! (endSeconds > startSeconds)) return;
+    Track audible = *t; // the note is heard even if its track is muted or another one is soloed
+    audible.mute = false;
+    const auto gain = trackMixGain (audible, false);
+    auto a = std::make_unique<Audition>();
+    a->serial = ++auditionSerial;
+    a->start = (std::int64_t) std::llround (startSeconds * cache->sampleRate());
+    a->end = (std::int64_t) std::llround (endSeconds * cache->sampleRate());
+    a->cache = std::move (cache);
+    a->left = gain.left;
+    a->right = gain.right;
+    if (! isRunning()) renderer.setPriorityTime (startSeconds);
+    epoch.retire (audition.exchange (a.release()));
+}
+
+void Engine::stopAudition() { epoch.retire (audition.exchange (nullptr)); }
+
+void Engine::setTransferArmed (bool armed) { transferArmed.store (armed); }
+
+// ---- audio thread ------------------------------------------------------------------------------
+
+void Engine::prepare (double newRate, int maxBlockSize)
+{
+    if (! (newRate > 0.0)) return;
+    const double position = positionSeconds.load();
+    scratchSize = std::max (64, maxBlockSize);
+    scratch.calloc (std::size_t (scratchSize) * 5);
+    playPos = (std::int64_t) std::llround (position * newRate);
+    wasActive = false;
+    coverState = 0.0f;
+    masterCurrent = -1.0f;
+    lastHostIdlePos = std::numeric_limits<std::int64_t>::min();
+    if (audioRate.exchange (newRate) != newRate || snapshot.load() == nullptr || renderer.sampleRate() != newRate)
+    {
+        rateDirty.store (true);
+        if (isMessageThreadOrNone()) applySampleRate(); // otherwise update() does it on the message thread
+    }
+}
+
+void Engine::release()
+{
+    recorder.endPass(); // processing is stopped while this is called
+    recordingNow.store (false);
+}
+
+void Engine::process (juce::AudioBuffer<float>& buffer, const HostTransport* host, bool nonRealtime)
+{
+    const int numChannels = buffer.getNumChannels(), total = buffer.getNumSamples();
+    const bool hostPlaying = host != nullptr && host->playing;
+    hosted.store (host != nullptr, std::memory_order_relaxed);
+    hostPlayingNow.store (hostPlaying, std::memory_order_relaxed);
+    if (host != nullptr)
+    {
+        if (host->bpm > 0.0) hostBpm.store (host->bpm, std::memory_order_relaxed);
+        if (host->sigNumerator > 0 && host->sigDenominator > 0)
+        {
+            hostSigNum.store (host->sigNumerator, std::memory_order_relaxed);
+            hostSigDen.store (host->sigDenominator, std::memory_order_relaxed);
+        }
+    }
+    if (numChannels == 0 || total == 0) return;
+    if (scratchSize == 0) // prepare() was never called
+    {
+        if (host == nullptr) buffer.clear();
+        return;
+    }
+    const double sr = audioRate.load (std::memory_order_relaxed);
+    const std::int64_t hostPos = host == nullptr ? 0
+                                 : host->hasTimeSamples ? host->timeSamples : (std::int64_t) std::llround (host->timeSeconds * sr);
+
+    if (nonRealtime && (hostPlaying || playing.load()))
+    {
+        // offline bounce: quality before speed, wait until the range about to play is rendered
+        const double start = hostPlaying ? double (hostPos) / sr : positionSeconds.load();
+        for (int i = 0; i < 10000 && ! renderer.isRangeClean (start, start + double (total) / sr); ++i)
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+    }
+
+    float* out0 = buffer.getWritePointer (0);
+    float* out1 = numChannels > 1 ? buffer.getWritePointer (1) : nullptr;
+    for (int c = 2; c < numChannels; ++c) buffer.clear (c, 0, total);
+
+    const AudioEpoch::ScopedAudioBlock audioBlock (epoch);
+    const MixSnapshot* snap = snapshot.load (std::memory_order_seq_cst);
+    if (snap != nullptr && snap->sampleRate != sr) snap = nullptr; // sample rate changed, new caches not there yet
+
+    for (int offset = 0; offset < total;)
+    {
+        const int n = std::min (total - offset, scratchSize);
+        processChunk (out0 + offset, out1 != nullptr ? out1 + offset : nullptr, n, host, hostPos + (hostPlaying ? offset : 0), snap);
+        offset += n;
+    }
+}
+
+void Engine::mixSegment (const MixSnapshot& snap, std::int64_t pos, int n, int offsetInChunk, int chunkLength) noexcept
+{
+    float* left = scratch.get() + offsetInChunk;
+    float* right = scratch.get() + scratchSize + offsetInChunk;
+    for (const auto& t : snap.tracks)
+    {
+        auto& state = *t.state;
+        if (! state.primed)
+        {
+            state.left = t.left;
+            state.right = t.right;
+            state.primed = true;
+        }
+        // gains glide to their new values over the chunk
+        const float stepL = (t.left - state.left) / float (chunkLength), stepR = (t.right - state.right) / float (chunkLength);
+        const float gainL = state.left + stepL * float (offsetInChunk), gainR = state.right + stepR * float (offsetInChunk);
+        if (gainL == 0.0f && gainR == 0.0f && stepL == 0.0f && stepR == 0.0f) continue;
+        t.cache->addTo (pos, n, left, right, gainL, stepL, gainR, stepR);
+    }
+}
+
+void Engine::processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap)
+{
+    float* mixL = scratch.get();
+    float* mixR = mixL + scratchSize;
+    float* cover = mixR + scratchSize; // 1 where the mix replaces the input (plugin), per sample
+    float* audL = cover + scratchSize;
+    float* audR = audL + scratchSize;
+    std::fill_n (mixL, n, 0.0f);
+    std::fill_n (mixR, n, 0.0f);
+    std::fill_n (cover, n, 0.0f);
+    std::fill_n (audL, n, 0.0f);
+    std::fill_n (audR, n, 0.0f);
+
+    const double sr = audioRate.load (std::memory_order_relaxed);
+    const bool hostPlaying = host != nullptr && host->playing;
+
+    // ---- where are we ----
+    if (host != nullptr)
+    {
+        if (hostPlaying)
+        {
+            playPos = hostPos;
+            if (playing.load (std::memory_order_relaxed)) playing.store (false);
+        }
+        else if (hostPos != lastHostIdlePos)
+        {
+            lastHostIdlePos = hostPos; // the host's cursor was moved while stopped: follow it
+            if (! playing.load (std::memory_order_relaxed)) playPos = std::max<std::int64_t> (0, hostPos);
+        }
+    }
+    const double locateTo = pendingLocate.exchange (nan);
+    if (! std::isnan (locateTo) && ! hostPlaying) playPos = std::max<std::int64_t> (0, (std::int64_t) std::llround (locateTo * sr));
+
+    // ---- transfer recording ----
+    const bool armed = transferArmed.load (std::memory_order_relaxed);
+    if (hostPlaying && armed)
+    {
+        const float* input[2] = { out0, out1 != nullptr ? out1 : out0 };
+        recorder.record (input, out1 != nullptr ? 2 : 1, n, playPos, sr);
+    }
+    else
+        recorder.endPass();
+    recordingNow.store (recorder.isRecording(), std::memory_order_relaxed);
+
+    // ---- mix ----
+    const bool local = ! hostPlaying && playing.load (std::memory_order_relaxed);
+    const bool active = hostPlaying || local;
+    const int fade = std::min (n, 256);
+    if (active && snap != nullptr)
+    {
+        const auto cycleFrom = (std::int64_t) std::llround (cycleStart.load (std::memory_order_relaxed) * sr);
+        const auto cycleTo = (std::int64_t) std::llround (cycleEnd.load (std::memory_order_relaxed) * sr);
+        const bool cycling = local && cycleOn.load (std::memory_order_relaxed) && cycleTo - cycleFrom >= 64;
+        int done = 0;
+        while (done < n)
+        {
+            const bool wrapping = cycling && playPos < cycleTo;
+            if (local && ! wrapping && playPos >= snap->endSample)
+            {
+                playing.store (false); // end of the document
+                break;
+            }
+            std::int64_t segment = n - done;
+            if (wrapping) segment = std::min (segment, cycleTo - playPos);
+            else if (local) segment = std::min (segment, snap->endSample - playPos);
+            mixSegment (*snap, playPos, int (segment), done, n);
+
+            // which of these samples lie inside material
+            auto it = std::partition_point (snap->coverage.begin(), snap->coverage.end(),
+                                            [this] (const std::pair<std::int64_t, std::int64_t>& r) { return r.second <= playPos; });
+            for (int i = 0; i < int (segment); ++i)
+            {
+                const std::int64_t p = playPos + i;
+                while (it != snap->coverage.end() && it->second <= p) ++it;
+                cover[done + i] = (it != snap->coverage.end() && it->first <= p) ? 1.0f : 0.0f;
+            }
+            playPos += segment;
+            done += int (segment);
+            if (wrapping && playPos >= cycleTo) playPos = cycleFrom;
+        }
+        for (const auto& t : snap->tracks)
+        {
+            t.state->left = t.left;
+            t.state->right = t.right;
+            t.state->primed = true;
+        }
+        if (! wasActive) // start: short fade in
+            for (int i = 0; i < fade; ++i)
+            {
+                const float g = float (i) / float (fade);
+                mixL[i] *= g;
+                mixR[i] *= g;
+            }
+    }
+    else if (! active && wasActive && snap != nullptr)
+    {
+        // stop: let the audio at the stop position fade out instead of cutting it
+        mixSegment (*snap, playPos, fade, 0, n);
+        for (int i = 0; i < fade; ++i)
+        {
+            const float g = 1.0f - float (i + 1) / float (fade);
+            mixL[i] *= g;
+            mixR[i] *= g;
+            cover[i] = host != nullptr ? g : 0.0f;
+        }
+    }
+    wasActive = active;
+
+    // ---- audition of a single note ----
+    if (const Audition* a = audition.load (std::memory_order_seq_cst))
+    {
+        if (a->cache->sampleRate() == sr)
+        {
+            if (a->serial != auditionPlaying)
+            {
+                auditionPlaying = a->serial;
+                auditionPos = a->start;
+            }
+            if (auditionPos < a->end)
+            {
+                const int count = int (std::min<std::int64_t> (n, a->end - auditionPos));
+                a->cache->addTo (auditionPos, count, audL, audR, a->left, 0.0f, a->right, 0.0f);
+                const float fadeLength = float (std::max (1.0, 0.003 * sr));
+                for (int i = 0; i < count; ++i)
+                {
+                    const std::int64_t p = auditionPos + i;
+                    const float g = std::min ({ 1.0f, float (p - a->start + 1) / fadeLength, float (a->end - p) / fadeLength });
+                    audL[i] *= g;
+                    audR[i] *= g;
+                }
+                auditionPos += count;
+            }
+        }
+    }
+
+    // ---- output ----
+    const float masterTarget = float (dbToGain (double (masterDb.load (std::memory_order_relaxed))));
+    if (masterCurrent < 0.0f) masterCurrent = masterTarget;
+    float master = masterCurrent;
+    const float masterStep = (masterTarget - masterCurrent) / float (n);
+    float peak0 = 0.0f, peak1 = 0.0f;
+
+    if (host != nullptr)
+    {
+        // plugin: crossfade (5 ms) between the input and the edited audio at the borders of the material
+        const float coverStep = float (1.0 / (0.005 * sr));
+        const bool passThrough = armed && hostPlaying; // while recording a transfer the input is heard
+        float c = coverState;
+        for (int i = 0; i < n; ++i)
+        {
+            const float target = passThrough ? 0.0f : cover[i];
+            c += std::clamp (target - c, -coverStep, coverStep);
+            if (out1 != nullptr)
+            {
+                out0[i] = out0[i] * (1.0f - c) + (mixL[i] * c + audL[i]) * master;
+                out1[i] = out1[i] * (1.0f - c) + (mixR[i] * c + audR[i]) * master;
+                peak1 = std::max (peak1, std::abs (out1[i]));
+            }
+            else
+                out0[i] = out0[i] * (1.0f - c) + 0.5f * ((mixL[i] + mixR[i]) * c + audL[i] + audR[i]) * master;
+            peak0 = std::max (peak0, std::abs (out0[i]));
+            master += masterStep;
+        }
+        coverState = c;
+    }
+    else
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            if (out1 != nullptr)
+            {
+                out0[i] = (mixL[i] + audL[i]) * master;
+                out1[i] = (mixR[i] + audR[i]) * master;
+                peak1 = std::max (peak1, std::abs (out1[i]));
+            }
+            else
+                out0[i] = 0.5f * (mixL[i] + mixR[i] + audL[i] + audR[i]) * master;
+            peak0 = std::max (peak0, std::abs (out0[i]));
+            master += masterStep;
+        }
+    }
+    masterCurrent = masterTarget;
+    if (out1 == nullptr) peak1 = peak0;
+    if (peak0 > peakLeft.load (std::memory_order_relaxed)) peakLeft.store (peak0, std::memory_order_relaxed);
+    if (peak1 > peakRight.load (std::memory_order_relaxed)) peakRight.store (peak1, std::memory_order_relaxed);
+    positionSeconds.store (double (playPos) / sr, std::memory_order_relaxed);
+}
+
+// ---- project -----------------------------------------------------------------------------------
+
+ProjectData Engine::projectData() const
+{
+    ProjectData data;
+    data.state = theSession.state();
+    data.settings.activeTrack = theSession.activeTrackId();
+    data.settings.selection = theSession.selection();
+    data.settings.snap = theSession.snap();
+    data.settings.masterGainDb = masterDb.load();
+    data.settings.cycleEnabled = cycleOn.load();
+    data.settings.cycleStart = cycleStart.load();
+    data.settings.cycleEnd = cycleEnd.load();
+    data.settings.position = position();
+    data.settings.uiState = const_cast<Session&> (theSession).uiState().createCopy(); // a private copy: ValueTrees share their data
+    return data;
+}
+
+void Engine::saveState (juce::MemoryBlock& dest)
+{
+    if (isMessageThreadOrNone())
+    {
+        writeProject (projectData(), dest, &blobCache);
+        return;
+    }
+    std::shared_ptr<const ProjectData> data;
+    {
+        const std::lock_guard<std::mutex> lock (publishedMutex);
+        data = published;
+    }
+    if (data != nullptr) writeProject (*data, dest, &blobCache);
+}
+
+juce::Result Engine::loadState (const void* data, std::size_t size)
+{
+    auto project = std::make_shared<ProjectData>();
+    const auto result = readProject (data, size, *project);
+    if (result.failed()) return result;
+    if (isMessageThreadOrNone())
+        applyProject (std::move (*project));
+    else
+        juce::MessageManager::callAsync ([this, project, stillAlive = alive]
+        {
+            if (stillAlive->load()) applyProject (std::move (*project));
+        });
+    return result;
+}
+
+void Engine::applyProject (ProjectData project)
+{
+    cancelAllJobs();
+    analysisCancelled.clear();
+    assembly.reset();
+    stop();
+    stopAudition();
+    masterDb.store (project.settings.masterGainDb);
+    cycleOn.store (project.settings.cycleEnabled);
+    cycleStart.store (project.settings.cycleStart);
+    cycleEnd.store (project.settings.cycleEnd);
+    theSession.setSnap (project.settings.snap);
+    theSession.uiState() = project.settings.uiState.isValid() ? project.settings.uiState : juce::ValueTree ("UI");
+    locate (project.settings.position);
+    theSession.reset (std::move (project.state), project.settings.activeTrack, std::move (project.settings.selection));
+}
+
+juce::Result Engine::saveProject (const juce::File& file)
+{
+    const auto result = saveProjectFile (file, projectData(), &blobCache);
+    if (result.failed()) return result;
+    currentFile = file;
+    theSession.markSaved();
+    theSession.notify ([] (SessionListener& l) { l.projectFileChanged(); });
+    return result;
+}
+
+juce::Result Engine::loadProject (const juce::File& file)
+{
+    ProjectData project;
+    const auto result = loadProjectFile (file, project);
+    if (result.failed()) return result;
+    applyProject (std::move (project));
+    currentFile = file;
+    theSession.notify ([] (SessionListener& l) { l.projectFileChanged(); });
+    return result;
+}
+
+void Engine::newProject()
+{
+    applyProject ({});
+    currentFile = juce::File();
+    theSession.notify ([] (SessionListener& l) { l.projectFileChanged(); });
+}
+
+// ---- export ------------------------------------------------------------------------------------
+
+bool Engine::startExport (const ExportOptions& options)
+{
+    if (exportRunning.load()) return false;
+    if (exportThread.joinable()) exportThread.join();
+    exportRunning.store (true);
+    exportCancel.store (false);
+    exportDone.store (false);
+    exportProgressValue.store (0.0f);
+    exportThread = std::thread ([this, doc = document(), options]
+    {
+        exportThreadResult = exportAudio (doc, options, [this] (float p)
+        {
+            exportProgressValue.store (p);
+            return ! exportCancel.load();
+        }, &sourceCache);
+        exportDone.store (true);
+    });
+    return true;
+}
+
+void Engine::cancelExport() { exportCancel.store (true); }
+} // namespace vm
