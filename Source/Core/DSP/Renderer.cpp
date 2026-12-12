@@ -207,7 +207,7 @@ namespace
         explicit Plan (const PreparedSource& src) : p (src), fs (src.sampleRate) {}
     };
 
-    void buildPlan (Plan& plan, const std::vector<Note>* notes, double offset)
+    void buildPlan (Plan& plan, const std::vector<Note>* notes, const std::vector<SourceRange>* removed, double offset)
     {
         const double fs = plan.fs;
         if (notes != nullptr)
@@ -249,6 +249,9 @@ namespace
         std::vector<std::pair<double, double>> displaced;
         for (const auto& g : plan.geoms)
             if (! g.identity) displaced.emplace_back (g.s0, g.s1);
+        if (removed != nullptr)
+            for (const auto& r : *removed)
+                if (std::isfinite (r.start) && std::isfinite (r.end) && r.end > r.start) displaced.emplace_back (r.start * fs, r.end * fs);
         std::sort (displaced.begin(), displaced.end());
         {
             std::size_t w = 0;
@@ -1077,7 +1080,7 @@ bool renderTrack (const RenderRequest& r, std::vector<std::vector<float>>& out, 
     if (numCh == 0 || count == 0) return true;
 
     Plan plan (*p);
-    buildPlan (plan, r.notes, r.trackOffset);
+    buildPlan (plan, r.notes, r.removedSource, r.trackOffset);
     const double fs = plan.fs;
     const i64 k0 = std::llround (r.startTime * sr); // output samples sit on the grid k / sr of the timeline
     constexpr i64 block = 16384;

@@ -16,6 +16,7 @@ struct RenderRequest
 {
     const PreparedSource* source = nullptr;
     const std::vector<Note>* notes = nullptr; // the track's notes (sorted by start, non-overlapping)
+    const std::vector<SourceRange>* removedSource = nullptr; // Track::removedSource (may be null)
     double trackOffset = 0.0;                 // Track::offset
     double startTime = 0.0;                   // timeline range to render, seconds
     double endTime = 0.0;
@@ -38,8 +39,8 @@ struct RenderRequest
     Notes on the implementation (Renderer.cpp):
       - Output samples sit on the grid k / sampleRate of the timeline; startTime is rounded to it.
       - "Moved / stretched" is read from the notes: a note whose time map is not the identity silences its
-        source slice wherever no note covers it. A deleted note leaves no trace in the note list, so its
-        audio plays in place again; to silence it, keep the note and set muted.
+        source slice wherever no note covers it. Deleted audio is passed in removedSource and is silent
+        in place the same way.
       - Inside a stretched note the audio follows noteSrcTimeAt at the note's ends and at its time handles;
         between them transients are kept at original speed and the rest takes up the difference.
 */

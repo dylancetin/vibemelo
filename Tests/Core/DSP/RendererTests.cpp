@@ -673,3 +673,23 @@ VM_TEST ("speed")
     CHECK (dur / chunkedTime > 10.0);
     CHECK (out[0].size() == (std::size_t) std::llround (dur * fs));
 }
+
+VM_TEST ("deleted audio stays silent in place")
+{
+    Scene sc;
+    sc.dur = 3.0;
+    sc.parts = { voiced (0.5, 1.0, 57.0), voiced (1.5, 2.0, 60.0), voiced (2.4, 2.8, 64.0) };
+    auto f = makeFixture (sc);
+    f.notes = { makeNote (1, 0.5, 1.0, 57.0f), makeNote (3, 2.4, 2.8, 64.0f) }; // the middle note was deleted
+    f.removed = { { 1.5, 2.0 } };
+    const auto out = f.render (0.0, 3.0)[0];
+    const auto& src = f.src();
+    CHECK (rmsOf (out, fs, 1.52, 1.98) == 0.0);
+    CHECK (std::equal (out.begin(), out.begin() + 60000, src.begin()));
+    CHECK (std::equal (out.begin() + 100000, out.end(), src.begin() + 100000));
+
+    // a note that still uses that audio (a pasted copy) plays it
+    f.notes.insert (f.notes.begin() + 1, makeNote (4, 1.5, 2.0, 60.0f));
+    const auto again = f.render (0.0, 3.0)[0];
+    CHECK (std::equal (again.begin(), again.end(), src.begin()));
+}

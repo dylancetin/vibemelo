@@ -212,6 +212,20 @@ const Note* Track::findNote (NoteId noteId) const
     for (auto& n : notes) if (n.id == noteId) return &n;
     return nullptr;
 }
+void Track::addRemovedSource (double s0, double s1)
+{
+    if (! (s1 > s0)) return;
+    removedSource.push_back ({ s0, s1 });
+    std::sort (removedSource.begin(), removedSource.end(), [] (const SourceRange& a, const SourceRange& b) { return a.start < b.start; });
+    std::vector<SourceRange> merged;
+    for (const auto& r : removedSource)
+    {
+        if (! merged.empty() && r.start <= merged.back().end) merged.back().end = std::max (merged.back().end, r.end);
+        else merged.push_back (r);
+    }
+    removedSource = std::move (merged);
+}
+
 double Track::endTime() const
 {
     double e = audio != nullptr ? offset + audio->duration() : offset;

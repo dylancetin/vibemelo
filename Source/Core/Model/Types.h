@@ -205,6 +205,13 @@ enum class Algorithm
     Universal   // no note detection; whole file as stretchable material
 };
 
+/** A stretch of a track's source audio, in source seconds. */
+struct SourceRange
+{
+    double start = 0.0;
+    double end = 0.0;
+};
+
 struct Track
 {
     TrackId id = 0;
@@ -217,6 +224,11 @@ struct Track
     double offset = 0.0;                     // timeline position of the audio start, seconds
 
     std::vector<Note> notes; // sorted by start; notes of one track never overlap on the timeline
+
+    /** Source audio the user deleted (notes removed or cut away). It stays silent at its original place instead of
+        playing through as uncovered audio. Sorted, merged. Notes that still reference this audio play normally. */
+    std::vector<SourceRange> removedSource;
+    void addRemovedSource (double srcStart, double srcEnd);
 
     float gainDb = 0.0f;
     float pan = 0.0f; // -1..1

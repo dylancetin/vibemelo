@@ -154,6 +154,7 @@ struct Fixture
     std::shared_ptr<vm::PitchTrack> pitch = std::make_shared<vm::PitchTrack>();
     std::shared_ptr<const vm::PreparedSource> prepared;
     std::vector<vm::Note> notes;
+    std::vector<vm::SourceRange> removed;
 
     void prepare() { prepared = vm::prepareSource (audio, pitch); }
     const std::vector<float>& src (std::size_t ch = 0) const { return audio->channels[ch]; }
@@ -163,6 +164,7 @@ struct Fixture
         vm::RenderRequest r;
         r.source = prepared.get();
         r.notes = &notes;
+        r.removedSource = &removed;
         r.trackOffset = offset;
         r.startTime = t0;
         r.endTime = t1;

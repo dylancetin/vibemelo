@@ -143,7 +143,7 @@ bool canMerge (const Track&, NoteId left, NoteId right);
     and to be consecutive pieces of the source audio. */
 EditResult moveSeparation (Track&, NoteId leftNote, double newTimelineTime);
 
-EditResult deleteNotes (Track&, const NoteIds&);
+EditResult deleteNotes (Track&, const NoteIds&); // also records the audio in Track::removedSource so it stays silent
 
 /** Empties a stretch of the timeline: notes inside are removed, notes reaching into it are cut back, a note
     spanning it is cut in two (result.created has the new right part). */

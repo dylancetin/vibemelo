@@ -607,6 +607,7 @@ EditResult deleteNotes (Track& t, const NoteIds& ids)
         {
             markNote (r, t, t.notes[i]);
             r.removed.push_back (t.notes[i].id);
+            t.addRemovedSource (t.notes[i].srcStart, t.notes[i].srcEnd);
         }
         else kept.push_back (std::move (t.notes[i]));
     }
@@ -634,6 +635,7 @@ EditResult clearRange (Document& doc, TrackId trackId, double t0, double t1)
         const bool keepLeft = t0 - n.start >= kMinNoteDuration, keepRight = n.end - t1 >= kMinNoteDuration;
         const Note original = n;
         bool idUsed = false;
+        double cutStart = original.srcStart, cutEnd = original.srcEnd; // source audio that goes away
         if (keepLeft)
         {
             Note left = original;
@@ -644,6 +646,7 @@ EditResult clearRange (Document& doc, TrackId trackId, double t0, double t1)
             if (left.srcEnd > left.srcStart)
             {
                 remeasure (*t, left);
+                cutStart = left.srcEnd;
                 out.push_back (std::move (left));
                 idUsed = true;
             }
@@ -661,11 +664,13 @@ EditResult clearRange (Document& doc, TrackId trackId, double t0, double t1)
                     r.created.push_back (right.id);
                 }
                 remeasure (*t, right);
+                cutEnd = right.srcStart;
                 out.push_back (std::move (right));
                 idUsed = true;
             }
         }
         if (! idUsed) r.removed.push_back (original.id);
+        t->addRemovedSource (cutStart, cutEnd);
     }
     if (r.changed) t->notes = std::move (out);
     return r;
