@@ -35,6 +35,9 @@ struct KeyEstimate
 {
     Scale scale;            // best major or minor key
     float confidence = 0.0f; // 0..1
+    /** How far the notes sit from the 440 Hz equal-tempered grid on average, -50..+50 cents (a take recorded to a
+        detuned instrument or tape). The key is estimated relative to this offset. */
+    float tuningOffsetCents = 0.0f;
 };
 /** Estimates the key from the notes of the given tracks (duration-weighted pitch-class profile). */
 KeyEstimate detectKey (const std::vector<const Track*>&);
