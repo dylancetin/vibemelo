@@ -258,10 +258,13 @@ IconShape make (Icon icon)
             break;
 
         case Icon::PitchCurves:
-            lens (st, 3.0f, 21.0f, 13.0f, 8.0f);
-            st.startNewSubPath (5.5f, 14.5f);
-            st.cubicTo (8.0f, 9.0f, 10.0f, 16.5f, 12.5f, 12.5f);
-            st.cubicTo (14.5f, 9.5f, 16.5f, 14.0f, 18.5f, 11.0f);
+            // a note outline with the wavering pitch line running through and beyond it
+            lens (st, 4.5f, 19.5f, 12.0f, 9.5f);
+            st.startNewSubPath (1.5f, 13.5f);
+            st.cubicTo (3.0f, 8.5f, 5.0f, 8.5f, 6.5f, 12.0f);
+            st.cubicTo (8.0f, 15.5f, 10.0f, 15.5f, 11.5f, 12.0f);
+            st.cubicTo (13.0f, 8.5f, 15.0f, 8.5f, 16.5f, 12.0f);
+            st.cubicTo (18.0f, 15.5f, 20.5f, 15.0f, 22.5f, 10.5f);
             break;
         case Icon::Reference:
             lens (st, 3.0f, 15.0f, 8.5f, 6.0f);

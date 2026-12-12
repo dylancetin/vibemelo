@@ -130,7 +130,7 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
         const bool show = emptyState.shouldShow();
         if (show)
         {
-            const int h = ctx.standalone ? 236 : 318;
+            const int h = ctx.standalone ? 228 : 296;
             emptyState.setBounds (noteEditor.getBounds().withSizeKeepingCentre (juce::jmin (460, noteEditor.getWidth() - 24),
                                                                               juce::jmin (h, noteEditor.getHeight() - 24)));
         }

@@ -357,12 +357,17 @@ void TopBar::paint (juce::Graphics& g)
         blob.closeSubPath();
         g.setGradientFill (juce::ColourGradient (theme::noteFillLight, mark.getX(), mark.getY() + 5.0f, theme::accentDeep, mark.getX(), mark.getBottom() - 4.0f, false));
         g.fillPath (blob);
+        // the pitch line of a sung note: three even waves through the blob
         juce::Path curve;
-        curve.startNewSubPath (x1 + 3.5f, cy + 1.5f);
-        curve.cubicTo (x1 + 7.0f, cy - 5.0f, x1 + 9.5f, cy + 5.5f, x1 + 13.0f, cy);
-        curve.cubicTo (x1 + 15.0f, cy - 3.0f, x1 + 17.0f, cy + 1.5f, x2 - 3.5f, cy - 1.5f);
+        const float left = x1 + 4.0f, step = (width - 8.0f) / 6.0f, amp = 3.4f;
+        curve.startNewSubPath (left, cy);
+        for (int i = 0; i < 6; ++i)
+        {
+            const float x = left + step * float (i), dir = (i % 2 == 0) ? -1.0f : 1.0f;
+            curve.cubicTo (x + step * 0.35f, cy + dir * amp, x + step * 0.65f, cy + dir * amp, x + step, cy);
+        }
         g.setColour (theme::window.withAlpha (0.85f));
-        g.strokePath (curve, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.strokePath (curve, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
     w.removeFromLeft (7.0f);
     const auto font = theme::font (16.0f, true);
@@ -416,19 +421,19 @@ void TopBar::resized()
 
     // what is left is shared by position, tempo, key (left) and master + activity (right)
     const int available = r.getWidth();
-    const int masterWidth = juce::jlimit (120, 176, available - 420);
+    const int masterWidth = juce::jlimit (120, 176, available - 440);
     activity.setBounds (r.removeFromRight (20).withSizeKeepingCentre (20, 20));
     r.removeFromRight (6);
     master.setBounds (place (r.removeFromRight (masterWidth)));
     r.removeFromRight (10);
 
     const int readouts = juce::jmax (0, r.getWidth());
-    const int positionWidth = juce::jlimit (96, 132, readouts * 34 / 100);
-    const int tempoWidth = juce::jlimit (96, 150, readouts * 36 / 100);
+    const int positionWidth = juce::jlimit (96, 132, readouts * 32 / 100);
+    const int tempoWidth = juce::jlimit (110, 176, readouts * 40 / 100);
     position.setBounds (place (r.removeFromLeft (positionWidth)));
     r.removeFromLeft (6);
     tempo.setBounds (place (r.removeFromLeft (tempoWidth)));
     r.removeFromLeft (6);
-    key.setBounds (place (r.removeFromLeft (juce::jlimit (0, 136, r.getWidth()))));
+    key.setBounds (place (r.removeFromLeft (juce::jlimit (0, 132, r.getWidth()))));
 }
 } // namespace vm::ui
