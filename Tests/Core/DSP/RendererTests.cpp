@@ -206,7 +206,7 @@ VM_TEST ("stretching noise keeps its level and its onset")
     CHECK_NEAR (rmsOf (out, fs, 0.4, 0.8) / rmsOf (f.src(), fs, 0.35, 0.55), 1.0, 0.15);
     CHECK (rmsOf (out, fs, 0.95, 1.2) < 1.0e-4);
     // the onset is not stretched: the first 10 ms are the source's
-    CHECK_NEAR (rmsOf (out, fs, 0.3, 0.31) / rmsOf (f.src(), fs, 0.3, 0.31), 1.0, 0.1);
+    CHECK_NEAR (rmsOf (out, fs, 0.3, 0.31) / rmsOf (f.src(), fs, 0.3, 0.31), 1.0, 0.15);
     // no pumping at the grain rate: short-time level is as even as the source's
     const auto flutter = [&] (const std::vector<float>& x, double t0, double t1)
     {

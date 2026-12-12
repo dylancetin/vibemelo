@@ -37,6 +37,8 @@ namespace
     constexpr double kMargin = 0.060;    // chains are synthesised this far beyond their ends
     constexpr double kFar = 1.0e17;
 
+    inline i64 floorDiv (i64 a, i64 b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+
     inline double smooth01 (double x)
     {
         x = std::clamp (x, 0.0, 1.0);
@@ -680,8 +682,7 @@ namespace
                 g.c = p.marks[m];
                 g.L = (p.marks[m] - p.marks[m - 1]) / g.alpha;
                 g.R = (p.marks[m + 1] - p.marks[m]) / g.alpha;
-                g.gain = float (g.alpha);
-                if (p.markKind[m] == MarkKind::Voiced) g.gain *= float (std::pow (std::clamp (std::exp2 (rho), 0.25, 4.0), -0.5));
+                g.gain = float (g.alpha); // a grain read faster is shorter; keep its weight (level is matched later)
             }
         }
         for (std::size_t i = 0; i + 1 < count; ++i)
@@ -793,7 +794,7 @@ namespace
         }
     }
 
-    bool synthChain (const Plan& plan, const Chain& c, i64 ca, i64 cb, std::vector<std::vector<float>>& buf, const std::function<bool()>& shouldCancel)
+    bool overlapAdd (const Plan& plan, const Chain& c, i64 ca, i64 cb, std::vector<std::vector<float>>& buf, const std::function<bool()>& shouldCancel)
     {
         const auto& um = c.um;
         if (um.size() < 2) return true;
@@ -814,6 +815,67 @@ namespace
         {
             if ((i & 127) == 127 && shouldCancel && shouldCancel()) return false;
             addGrain (plan.p, grains[i], ca, cb, buf, win);
+        }
+        return true;
+    }
+
+    /** Renders local samples [ca, cb) of a chain into buf (one vector per channel, zeroed, of that length).
+
+        Overlap-add at a new grain spacing does not keep the level: how the partials of neighbouring
+        grains add up depends on the voice and on the shift. So the result is matched to the level the
+        source has at the same place, in blocks on a fixed grid (so that it does not depend on the range). */
+    bool synthChain (const Plan& plan, const Chain& c, i64 ca, i64 cb, std::vector<std::vector<float>>& buf, const std::function<bool()>& shouldCancel)
+    {
+        constexpr i64 block = 1024;
+        const std::size_t numCh = buf.size();
+        // sample j lies between the centres of blocks q and q + 1; their gains are smoothed over one more block each side
+        const i64 qFirst = floorDiv (2 * ca - block, 2 * block) - 1;
+        const i64 qLast = floorDiv (2 * (cb - 1) - block, 2 * block) + 2;
+        const i64 ea = qFirst * block, eb = (qLast + 1) * block;
+        std::vector<std::vector<float>> ext (numCh, std::vector<float> ((std::size_t) (eb - ea), 0.0f));
+        if (! overlapAdd (plan, c, ea, eb, ext, shouldCancel)) return false;
+
+        const auto& p = plan.p;
+        const auto count = (std::size_t) (qLast - qFirst + 1);
+        std::vector<double> raw (count, 1.0);
+        for (std::size_t b = 0; b < count; ++b)
+        {
+            const i64 start = ea + (i64) b * block;
+            double e = 0.0;
+            for (std::size_t ch = 0; ch < numCh; ++ch)
+            {
+                const float* x = ext[ch].data() + (std::size_t) b * (std::size_t) block;
+                for (i64 i = 0; i < block; ++i) e += double (x[i]) * double (x[i]);
+            }
+            const double outPower = e / double (numCh) / double (block);
+            const double s0 = chainSrc (plan, c, double (start)), s1 = chainSrc (plan, c, double (start + block));
+            if (s1 - s0 < 8.0 || outPower < 1.0e-12) continue;
+            const double srcPower = (p.powerIntegral (s1) - p.powerIntegral (s0)) / (s1 - s0);
+            if (srcPower < 1.0e-12) continue;
+            double g = std::clamp (std::sqrt (srcPower / outPower), 0.5, 2.0);
+            // leave small differences alone: unchanged audio must stay exactly as it is
+            g = g > 1.0 ? 1.0 + std::max (0.0, g - 1.03) : 1.0 - std::max (0.0, 0.97 - g);
+            raw[b] = g;
+        }
+        const auto smoothed = [&] (i64 q)
+        {
+            const auto i = (std::size_t) (q - qFirst);
+            return 0.25 * raw[i - 1] + 0.5 * raw[i] + 0.25 * raw[i + 1];
+        };
+        i64 q = std::numeric_limits<i64>::min();
+        double g0 = 1.0, g1 = 1.0;
+        for (i64 j = ca; j < cb; ++j)
+        {
+            const i64 qj = floorDiv (2 * j - block, 2 * block);
+            if (qj != q)
+            {
+                q = qj;
+                g0 = smoothed (q);
+                g1 = smoothed (q + 1);
+            }
+            const double x = (double (j) - (double (q) + 0.5) * double (block)) / double (block);
+            const float g = float (g0 + (g1 - g0) * x);
+            for (std::size_t ch = 0; ch < numCh; ++ch) buf[ch][(std::size_t) (j - ca)] = g * ext[ch][(std::size_t) (j - ea)];
         }
         return true;
     }
@@ -863,7 +925,6 @@ namespace
         return table[i] * (1.0f - a) + table[i + 1] * a;
     }
 
-    inline i64 floorDiv (i64 a, i64 b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 
     // ---- rendering on the local grid -------------------------------------------------------------------
 

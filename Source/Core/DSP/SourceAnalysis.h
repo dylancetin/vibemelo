@@ -33,6 +33,7 @@ struct PreparedSource
     std::vector<float> env;         // smoothed RMS (about 10 ms)
     std::vector<float> stretch;     // 0..1: how freely the cell may be time-stretched (0 on transients)
     std::vector<double> stretchCum; // integral of stretch in samples; size cells + 1
+    std::vector<double> powerCum;   // running sum of the squared samples (mean over channels); size cells + 1
 
     /** Index i with marks[i] <= s < marks[i + 1], clamped to a valid interval. */
     std::size_t intervalAt (double s) const;
@@ -43,5 +44,7 @@ struct PreparedSource
         return cell >= 0 && cell < (std::int64_t) stretch.size() ? stretch[(std::size_t) cell] : 1.0f;
     }
     float envAt (double s) const;
+    /** Sum of the squared source samples (mean over channels) from sample 0 to s. */
+    double powerIntegral (double s) const;
 };
 } // namespace vm

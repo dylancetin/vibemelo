@@ -460,6 +460,16 @@ double PreparedSource::stretchIntegral (double s) const
     return stretchCum[(std::size_t) cell] + double (stretch[(std::size_t) cell]) * (s - double (cell * envHop));
 }
 
+double PreparedSource::powerIntegral (double s) const
+{
+    if (s <= 0.0 || powerCum.size() < 2) return 0.0;
+    const double x = s / double (envHop);
+    const auto cells = powerCum.size() - 1;
+    if (x >= double (cells)) return powerCum[cells];
+    const auto c = (std::size_t) x;
+    return powerCum[c] + (x - double (c)) * (powerCum[c + 1] - powerCum[c]);
+}
+
 float PreparedSource::envAt (double s) const
 {
     if (env.empty()) return 0.0f;
@@ -492,6 +502,18 @@ std::shared_ptr<const PreparedSource> prepareSource (std::shared_ptr<const Audio
     }
 
     buildEnvelopes (*p, mono);
+    {
+        const std::size_t hop = (std::size_t) p->envHop, cells = p->env.size();
+        const double scale = audio->numChannels() > 0 ? 1.0 / double (audio->numChannels()) : 0.0;
+        p->powerCum.assign (cells + 1, 0.0);
+        for (std::size_t c = 0; c < cells; ++c)
+        {
+            double e = 0.0;
+            for (const auto& ch : audio->channels)
+                for (std::size_t i = c * hop; i < std::min (n, (c + 1) * hop); ++i) e += double (ch[i]) * double (ch[i]);
+            p->powerCum[c + 1] = p->powerCum[c] + e * scale;
+        }
+    }
     buildMarks (*p, mono);
     return p;
 }
