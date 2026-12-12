@@ -1,0 +1,64 @@
+// Slim status bar: a hint for the current tool or the latest feedback message on the left; background
+// activity, selection and audio format on the right.
+#pragma once
+#include "UI/Shell/Widgets.h"
+
+namespace vm::ui
+{
+class StatusBar : public juce::Component, private SessionListener, private juce::Timer, private juce::ChangeListener
+{
+public:
+    static constexpr int height = 24;
+
+    explicit StatusBar (AppContext&);
+    ~StatusBar() override;
+
+    /** Shows a message for a few seconds in place of the tool hint. */
+    void showMessage (const juce::String&);
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override { returnFocusToEditor (*this); }
+
+private:
+    void timerCallback() override;
+    void changeListenerCallback (juce::ChangeBroadcaster*) override { update(); }
+    void documentChanged (const DocumentChange&) override { update(); }
+    void selectionChanged() override { update(); }
+    void activeTrackChanged() override { update(); }
+    void analysisProgressChanged() override { update(); }
+    void renderProgressChanged() override { update(); }
+    void exportProgressChanged() override { update(); }
+    void transportChanged() override { update(); }
+    void update();
+
+    AppContext& ctx;
+    juce::String message, hint, activity, selection, format;
+    bool activityBusy = false;
+    int messageTicks = 0;
+};
+
+/** Card shown over the empty note editor: how to get audio in, or the progress of the first import. */
+class EmptyState : public juce::Component, private SessionListener
+{
+public:
+    explicit EmptyState (AppContext&);
+    ~EmptyState() override;
+
+    /** True while there is nothing to edit (no tracks). The editor shows the card then. */
+    bool shouldShow() const;
+    std::function<void()> onVisibilityMayHaveChanged;
+    void setFileDragActive (bool active);
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    void documentChanged (const DocumentChange&) override { changed(); }
+    void analysisProgressChanged() override { changed(); }
+    void transportChanged() override { changed(); }
+    void changed();
+
+    AppContext& ctx;
+    IconButton action;
+    bool dragActive = false;
+};
+} // namespace vm::ui

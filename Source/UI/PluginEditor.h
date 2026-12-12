@@ -1,39 +1,42 @@
-// PLACEHOLDER root editor. Replaced by the shell (bars, panels, layout, menus, commands).
+// The root editor: creates the AppContext and the look-and-feel and lays out the application shell (menu bar,
+// top bar, toolbar, track list, note editor, inspector, status bar). Used as the plugin editor in a host and as
+// the content of the standalone application's window.
 #pragma once
 #include "Plugin/PluginProcessor.h"
 #include "UI/AppContext.h"
-#include "UI/NoteEditor/NoteEditorPanel.h"
-#include "UI/Panels/InspectorPanel.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 
-class VibeMeloEditor : public juce::AudioProcessorEditor
+class VibeMeloEditor : public juce::AudioProcessorEditor, public juce::FileDragAndDropTarget
 {
 public:
-    explicit VibeMeloEditor (VibeMeloProcessor& p)
-        : AudioProcessorEditor (p), ctx (p.engine(), p.isStandalone()), noteEditor (ctx), inspector (ctx)
-    {
-        addAndMakeVisible (noteEditor);
-        addAndMakeVisible (inspector);
-        setResizable (true, true);
-        setSize (1280, 800);
-        // Test hook used by scripts/linux/shot.sh: VIBEMELO_OPEN=<audio or .vibemelo file> loads it at startup.
-        const auto open = juce::SystemStats::getEnvironmentVariable ("VIBEMELO_OPEN", {});
-        if (open.isNotEmpty())
-        {
-            const juce::File f (open);
-            if (f.hasFileExtension ("vibemelo")) p.engine().loadProject (f);
-            else p.engine().importFile (f);
-        }
-    }
-    void resized() override
-    {
-        auto r = getLocalBounds();
-        inspector.setBounds (r.removeFromLeft (vm::ui::theme::sidePanelWidth));
-        noteEditor.setBounds (r);
-    }
+    explicit VibeMeloEditor (VibeMeloProcessor&);
+    ~VibeMeloEditor() override;
+
+    vm::ui::AppContext& context();
+
+    // ---- used by the standalone application ----
+    /** Opens a project file (after the unsaved-changes prompt) or imports an audio file. */
+    void openFile (const juce::File&);
+    /** Asks about unsaved changes; proceed is true once the project may be closed. Asynchronous. */
+    void confirmClose (std::function<void (bool proceed)>);
+    /** Performs the command bound to a key press. False if the key is not a shortcut or the command is disabled. */
+    bool handleShortcut (const juce::KeyPress&);
+
+    void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override;
+    void resized() override;
+    bool keyPressed (const juce::KeyPress&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void parentHierarchyChanged() override;
+
+    bool isInterestedInFileDrag (const juce::StringArray& files) override;
+    void fileDragEnter (const juce::StringArray&, int, int) override;
+    void fileDragExit (const juce::StringArray&) override;
+    void filesDropped (const juce::StringArray& files, int, int) override;
 
 private:
-    vm::ui::AppContext ctx;
-    vm::ui::NoteEditorPanel noteEditor;
-    vm::ui::InspectorPanel inspector;
+    struct Shell;
+    std::unique_ptr<Shell> shell;
+    bool fileDragActive = false;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VibeMeloEditor)
 };
