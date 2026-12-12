@@ -1,0 +1,327 @@
+// Engine: everything between the model and the outside world. Owns the Session and runs import, analysis,
+// rendering, playback, transfer recording, project files and export.
+#pragma once
+#include "AudioEpoch.h"
+#include "Export.h"
+#include "ProjectFile.h"
+#include "RenderCache.h"
+#include "Session.h"
+#include "TransferRecorder.h"
+#include <juce_audio_basics/juce_audio_basics.h>
+#include <juce_events/juce_events.h>
+#include <deque>
+
+namespace vm
+{
+/** A background job shown to the user (see Engine::jobs()). */
+struct JobInfo
+{
+    enum class Kind
+    {
+        Import,     // load a file into a new track, then analyse it
+        Analysis,   // analyse a track that has audio but no analysis yet
+        Reanalysis, // analyse a track again with another algorithm
+        Transfer    // merge a recorded pass into a track and analyse it
+    };
+    enum class Stage { Queued, Loading, Analysing };
+
+    std::uint64_t id = 0;
+    Kind kind = Kind::Import;
+    Stage stage = Stage::Queued;
+    TrackId track = 0;   // 0 while an import has not created its track yet
+    juce::String name;   // file or track name
+    float progress = 0;  // 0..1 of the current stage
+};
+
+/** Peak output levels since the last call that asked to reset them. Linear gain, 1.0 = full scale. */
+struct OutputLevels
+{
+    float peakLeft = 0.0f;
+    float peakRight = 0.0f;
+};
+
+/**
+    One Engine per plugin instance / standalone app. It owns the Session (document + editing state) and keeps
+    the audio in step with it.
+
+    THREADING
+      - Message thread: everything, unless a function says otherwise. The UI talks to the engine and its
+        session only from the message thread and gets all callbacks (SessionListener) there.
+      - Audio thread: process() only (plus prepare() / release(), which hosts call while processing is
+        stopped). process() takes no locks, allocates nothing and never waits for other threads.
+      - Any thread: the functions marked "any thread" (transport, levels, progress queries).
+      - Background threads (analysis worker, render workers, export) are internal.
+
+    The engine polls its background work in update(). With Options::autoUpdate (default) a timer calls it 30
+    times a second; without (tests, command line tool) the owner calls update() itself.
+
+    WHAT HAPPENS WHEN
+      - importFile(): the file is loaded in the background, a track is added (undo step "Import <name>"), the
+        analysis runs in the background (jobs(), analysisProgressChanged), and when it finishes the notes
+        appear (documentChanged, kind Amend) and the first render starts.
+      - Any track that has audio but no analysis (e.g. after loading a project saved during an analysis) is
+        analysed automatically.
+      - Every document change (Session::perform, gestures, undo, redo) re-renders the affected audio in the
+        background; playback uses the previous audio of a range until the new audio is ready.
+*/
+class Engine : private juce::Timer
+{
+public:
+    struct Options
+    {
+        bool autoUpdate = true; // run update() from a timer (needs a message loop)
+        int renderThreads = 0;  // 0 = pick from the number of CPU cores
+    };
+
+    Engine();
+    explicit Engine (const Options&);
+    ~Engine() override;
+
+    /** The document and editing state. Message thread. */
+    Session& session() noexcept { return theSession; }
+    const Session& session() const noexcept { return theSession; }
+    const Document& document() const noexcept { return theSession.document(); }
+
+    /** Message thread. Collects results of background work and sends the pending listener callbacks. Called by
+        the engine's timer unless Options::autoUpdate is false. */
+    void update();
+
+    // ---- import and analysis (message thread) ----------------------------------------------------
+
+    /** Queues a file (WAV, AIFF, FLAC, OGG, MP3) for import into a new track. Returns the job id. Several
+        imports may be queued; they run one after another. Errors are reported through lastImportError(). */
+    std::uint64_t importFile (const juce::File&);
+    /** Adds a track with the given audio at once and queues its analysis. Returns the new track's id. */
+    TrackId addTrack (std::shared_ptr<const AudioData>, const juce::String& name, double offset = 0.0);
+    /** Analyses a track again with another algorithm. When it finishes, the track's notes are replaced (note
+        edits are lost) as one undo step "Change Algorithm". The track stays playable meanwhile. */
+    std::uint64_t reanalyse (TrackId, Algorithm);
+    /** Cancels a job. A cancelled import leaves no track; a cancelled first analysis leaves the track
+        without notes (and silent) until reanalyse() is called for it. */
+    void cancelJob (std::uint64_t jobId);
+    void cancelAllJobs();
+    /** Jobs that are queued or running, in order. */
+    std::vector<JobInfo> jobs() const;
+    bool isAnalysing() const { return ! activeJobs.empty(); }
+    /** True while the track's audio is waiting for or undergoing its (first, re- or transfer) analysis. */
+    bool isTrackBusy (TrackId) const;
+    /** Message of the most recent failed import ("" if the last one succeeded). */
+    juce::String lastImportError() const { return importError; }
+
+    // ---- rendering ---------------------------------------------------------------------------------
+
+    /** Blocks of audio (and sources) still to be rendered; 0 = playback matches the document. Any thread. */
+    int pendingRenderWork() const noexcept { return renderer.pendingWork(); }
+    /** Blocks the caller until all rendering is done (or the timeout passed). Not for the audio thread;
+        meant for tests and offline tools. Returns true if everything is rendered. */
+    bool waitForRenders (int timeoutMs) { return renderer.waitUntilIdle (timeoutMs); }
+    /** Copies rendered audio of a track from the cache: timeline samples at sampleRate(), cache channels
+        (1 or 2). For tests and displays of the edited waveform. Any non-audio thread. */
+    bool readRenderedAudio (TrackId id, std::int64_t startSample, int numSamples, std::vector<std::vector<float>>& out) const
+    {
+        return renderer.read (id, startSample, numSamples, out);
+    }
+
+    // ---- transport (any thread unless noted) ---------------------------------------------------------
+
+    /** Starts the engine's own transport at position(). Ignored while a host is playing. Stops by itself at
+        the end of the document unless cycling. */
+    void play();
+    void stop();
+    void togglePlay() { isPlaying() ? stop() : play(); }
+    /** True while the engine's own transport runs. */
+    bool isPlaying() const noexcept { return playing.load(); }
+    /** True while audio is moving: own transport or host playback. */
+    bool isRunning() const noexcept { return isPlaying() || isHostPlaying(); }
+    /** Moves the playhead (seconds). While a host plays, the host's position wins. */
+    void locate (double seconds);
+    /** Playhead in seconds on the document timeline. Poll it from a UI timer; it is not sent to listeners. */
+    double position() const noexcept;
+
+    void setCycleEnabled (bool);
+    bool isCycleEnabled() const noexcept { return cycleOn.load(); }
+    /** Cycle range in seconds. The own transport jumps from end to start while cycling is enabled. */
+    void setCycleRange (double start, double end);
+    TimeRange cycleRange() const noexcept { return { cycleStart.load(), cycleEnd.load() }; }
+
+    /** Sample rate playback runs at (set by prepare(); 44100 before). */
+    double sampleRate() const noexcept { return audioRate.load(); }
+
+    // ---- mix --------------------------------------------------------------------------------------
+    // Track gain, pan, mute and solo are fields of vm::Track: change them with Session::perform or a gesture
+    // (e.g. a fader drag). They take effect without re-rendering.
+
+    void setMasterGainDb (float db);
+    float masterGainDb() const noexcept { return masterDb.load(); }
+    /** Output peaks since the last call with reset = true. Any thread (one meter should do the resetting). */
+    OutputLevels outputLevels (bool reset = true) noexcept;
+
+    /** Plays the rendered audio of one note once, on top of whatever else plays (for clicks on a note and
+        while dragging it: call it again after an edit to hear the result). Message thread. */
+    void auditionNote (TrackId, NoteId);
+    /** Same for any timeline range of a track. */
+    void auditionRange (TrackId, double startSeconds, double endSeconds);
+    void stopAudition();
+
+    // ---- plugin "transfer" ----------------------------------------------------------------------------
+
+    /** Arms / disarms the transfer: while armed and the host plays, the plugin's input is recorded into the
+        active track at the host's timeline position (a new track if there is none). When the host stops, the
+        recorded pass is analysed and appears as the undo step "Transfer". Any thread. */
+    void setTransferArmed (bool);
+    bool isTransferArmed() const noexcept { return transferArmed.load(); }
+    /** True while input is being recorded. Any thread. */
+    bool isRecording() const noexcept { return recordingNow.load(); }
+    /** True if process() is being driven by a host transport (plugin), false for the standalone. Any thread. */
+    bool isHosted() const noexcept { return hosted.load(); }
+    bool isHostPlaying() const noexcept { return hostPlayingNow.load(); }
+
+    // ---- audio (see THREADING) ---------------------------------------------------------------------------
+
+    /** Before processing starts and whenever the sample rate or maximum block size changes. */
+    void prepare (double sampleRate, int maxBlockSize);
+    void release();
+    /**
+        Audio thread. buffer holds the input and receives the output (1 or 2 channels).
+          host == nullptr (standalone): output = the mix while the own transport plays, silence otherwise.
+          host != nullptr (plugin): while the host plays, output = the edited audio wherever transferred or
+            imported material exists and the input elsewhere (the input everywhere while a transfer is being
+            recorded); while the host is stopped, the own transport may play the same way; otherwise the input
+            passes through.
+        nonRealtime: the caller is an offline bounce; process() then waits for pending renders of the range
+        it is about to play (the only case in which it blocks).
+    */
+    void process (juce::AudioBuffer<float>& buffer, const HostTransport* host, bool nonRealtime = false);
+
+    // ---- project (message thread unless noted) -----------------------------------------------------------
+
+    /** The whole project as one blob (see ProjectFile.h). Any thread: off the message thread it uses the copy
+        of the state that update() last published. */
+    void saveState (juce::MemoryBlock& dest);
+    /** Replaces the project by a saved one. Off the message thread the load is deferred to the message thread. */
+    juce::Result loadState (const void* data, std::size_t size);
+
+    /** Saves to a .vibemelo file and makes it the project file; clears the dirty flag. */
+    juce::Result saveProject (const juce::File&);
+    /** Loads a .vibemelo file. On failure the current project is kept. */
+    juce::Result loadProject (const juce::File&);
+    /** Starts an empty project. */
+    void newProject();
+    /** File of the last successful saveProject / loadProject; empty for an unsaved project. */
+    juce::File projectFile() const { return currentFile; }
+    /** Unsaved changes? (Same as Session::isDirty.) */
+    bool isDirty() const noexcept { return theSession.isDirty(); }
+    /** Snapshot of everything that would be saved. */
+    ProjectData projectData() const;
+
+    // ---- export (message thread) ---------------------------------------------------------------------------
+
+    /** Renders the current document to a file in the background. One export at a time: returns false if one
+        is running. Listeners get exportProgressChanged while it runs and once when it has finished. */
+    bool startExport (const ExportOptions&);
+    void cancelExport();
+    bool isExporting() const noexcept { return exportRunning.load(); }
+    float exportProgress() const noexcept { return exportProgressValue.load(); }
+    /** Result of the last finished export. */
+    juce::Result lastExportResult() const { return exportResult; }
+
+private:
+    struct Job;
+    struct MixSnapshot;
+    struct TrackMixState;
+    struct Audition;
+    struct PassAssembly;
+
+    void timerCallback() override { update(); }
+    void documentChanged (const DocumentChange&);
+    void rebuildSnapshot();
+    void queueMissingAnalyses();
+    std::shared_ptr<Job> addJob (std::shared_ptr<Job>);
+    void workerRun();
+    void handleJobEvents();
+    void finishJob (const std::shared_ptr<Job>&);
+    void finishAnalysis (Job&);
+    void finishReanalysis (Job&);
+    void finishTransfer (const std::shared_ptr<Job>&);
+    void removeJob (const std::shared_ptr<Job>&);
+    void collectRecordedPasses();
+    void submitPass (PassAssembly&);
+    void followHostTempo();
+    void applyProject (ProjectData);
+    void applySampleRate();
+    void notifyTransport();
+    void processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap);
+    void mixSegment (const MixSnapshot&, std::int64_t pos, int n, int offsetInChunk, int chunkLength) noexcept;
+
+    // message thread
+    Session theSession;
+    AudioEpoch epoch;
+    SourceCache sourceCache;
+    RenderManager renderer;
+    AudioBlobCache blobCache;
+    std::map<TrackId, std::shared_ptr<TrackMixState>> mixStates;
+    std::vector<std::shared_ptr<Job>> activeJobs;
+    std::set<TrackId> analysisCancelled;
+    std::uint64_t nextJobId = 1;
+    juce::String importError;
+    juce::File currentFile;
+    std::unique_ptr<PassAssembly> assembly;
+    std::uint64_t auditionSerial = 0;
+    int colourIndex = 0;
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
+
+    // last values sent to listeners
+    bool sentPlaying = false, sentHostPlaying = false, sentRecording = false, sentArmed = false, sentHosted = false, sentCycle = false;
+    int sentPending = 0;
+    std::uint64_t sentRenderCounter = 0;
+    float sentJobProgress = -1.0f, sentExportProgress = -1.0f;
+    bool sentExporting = false;
+
+    // analysis worker
+    std::thread worker;
+    std::mutex jobMutex;
+    std::condition_variable jobWake;
+    std::deque<std::shared_ptr<Job>> jobQueue;                        // guarded by jobMutex
+    std::vector<std::pair<std::shared_ptr<Job>, bool>> jobEvents;     // (job, finished?) guarded by jobMutex
+    bool workerQuit = false;
+
+    // state published for saveState() off the message thread
+    std::mutex publishedMutex;
+    std::shared_ptr<const ProjectData> published;
+    bool publishedStale = true;
+
+    // export
+    std::thread exportThread;
+    std::atomic<bool> exportRunning { false }, exportCancel { false }, exportDone { false };
+    std::atomic<float> exportProgressValue { 0.0f };
+    juce::Result exportResult = juce::Result::ok();
+    juce::Result exportThreadResult = juce::Result::ok();
+
+    // shared with the audio thread (atomics / epoch-protected pointers)
+    std::atomic<MixSnapshot*> snapshot { nullptr };
+    std::atomic<Audition*> audition { nullptr };
+    std::atomic<double> audioRate { 44100.0 };
+    std::atomic<bool> rateDirty { false };
+    std::atomic<bool> playing { false }, cycleOn { false }, transferArmed { false };
+    std::atomic<bool> hosted { false }, hostPlayingNow { false }, recordingNow { false };
+    std::atomic<double> cycleStart { 0.0 }, cycleEnd { 0.0 };
+    std::atomic<double> positionSeconds { 0.0 }, pendingLocate;
+    std::atomic<float> masterDb { 0.0f };
+    std::atomic<float> peakLeft { 0.0f }, peakRight { 0.0f };
+    std::atomic<double> hostBpm { 0.0 };
+    std::atomic<int> hostSigNum { 0 }, hostSigDen { 0 };
+    TransferRecorder recorder;
+
+    // audio thread only
+    juce::HeapBlock<float> scratch;
+    int scratchSize = 0;
+    std::int64_t playPos = 0;
+    std::int64_t lastHostIdlePos = std::numeric_limits<std::int64_t>::min();
+    bool wasActive = false;
+    float coverState = 0.0f, masterCurrent = -1.0f;
+    std::uint64_t auditionPlaying = 0;
+    std::int64_t auditionPos = 0;
+
+    JUCE_DECLARE_NON_COPYABLE (Engine)
+};
+} // namespace vm
