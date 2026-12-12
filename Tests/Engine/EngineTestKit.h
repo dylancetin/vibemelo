@@ -4,6 +4,7 @@
 #include "Engine/Engine.h"
 #include "TestKit.h"
 #include <chrono>
+#include <cmath>
 #include <thread>
 
 namespace vmtest
@@ -14,15 +15,34 @@ inline float signalAt (int tag, std::int64_t i)
     return 0.3f * std::sin (float (i) * 0.011f * float (tag)) + 0.1f * std::sin (float (i) * 0.37f + float (tag));
 }
 
+/** A short sung-like melody (harmonic tones of 0.34 s separated by short silences), so the real analysis
+    finds several pitched notes. Different tags give different melodies; channels differ in level. */
 inline std::shared_ptr<vm::AudioData> makeAudio (double seconds, double sampleRate, int channels, int tag)
 {
     auto a = std::make_shared<vm::AudioData>();
     a->sampleRate = sampleRate;
     const auto frames = (std::size_t) std::llround (seconds * sampleRate);
+    std::vector<float> mono (frames, 0.0f);
+    const double step = 0.42, tone = 0.34, twoPi = 6.283185307179586;
+    double phase = 0.0;
+    for (std::size_t i = 0; i < frames; ++i)
+    {
+        const double t = double (i) / sampleRate;
+        const int k = int (t / step);
+        const double local = t - double (k) * step;
+        const double midi = 55.0 + double ((k * 5 + tag * 3) % 12);
+        phase += twoPi * 440.0 * std::pow (2.0, (midi - 69.0) / 12.0) / sampleRate;
+        if (local >= tone) continue;
+        const double env = std::min ({ 1.0, local / 0.02, (tone - local) / 0.03 });
+        double v = 0.0;
+        for (int h = 1; h <= 6; ++h) v += std::sin (phase * h) / double (h);
+        mono[i] = float (0.25 * env * v);
+    }
     for (int c = 0; c < channels; ++c)
     {
-        std::vector<float> v (frames);
-        for (std::size_t i = 0; i < frames; ++i) v[i] = signalAt (tag + c * 7, std::int64_t (i));
+        auto v = mono;
+        const float g = 1.0f - 0.2f * float (c);
+        for (auto& x : v) x *= g;
         a->channels.push_back (std::move (v));
     }
     return a;

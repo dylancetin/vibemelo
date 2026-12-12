@@ -38,7 +38,7 @@ bool notesEqual (const Note& a, const Note& b)
            && a.start == b.start && a.end == b.end && a.pitchShift == b.pitchShift
            && a.pitchModulation == b.pitchModulation && a.pitchDrift == b.pitchDrift
            && a.formantShift == b.formantShift && a.gainDb == b.gainDb && a.fadeIn == b.fadeIn
-           && a.fadeOut == b.fadeOut && a.attackSpeed == b.attackSpeed && a.muted == b.muted
+           && a.fadeOut == b.fadeOut && a.attackSpeed == b.attackSpeed && a.muted == b.muted && a.pitchEditedByHand == b.pitchEditedByHand
            && a.timeHandles.size() == b.timeHandles.size()))
         return false;
     for (std::size_t i = 0; i < a.timeHandles.size(); ++i)
@@ -75,6 +75,15 @@ RenderRanges diffForRender (const Document& before, const Document& after)
             if (n.srcStart + offset != n.start || n.srcEnd + offset != n.end)
                 out.add (t.id, n.srcStart + offset - pad, n.srcEnd + offset + pad);
         };
+        // deleted audio falls silent at its original place (and comes back on undo)
+        const auto removedEqual = [] (const std::vector<SourceRange>& a, const std::vector<SourceRange>& b)
+        {
+            return a.size() == b.size()
+                && std::equal (a.begin(), a.end(), b.begin(), [] (const SourceRange& x, const SourceRange& y) { return x.start == y.start && x.end == y.end; });
+        };
+        if (! removedEqual (old->removedSource, t.removedSource))
+            for (const auto* list : { &old->removedSource, &t.removedSource })
+                for (const auto& x : *list) out.add (t.id, x.start + t.offset - pad, x.end + t.offset + pad);
         if (notesEqual (old->notes, t.notes)) continue;
         std::unordered_map<NoteId, const Note*> oldById;
         oldById.reserve (old->notes.size());

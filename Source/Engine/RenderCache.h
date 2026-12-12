@@ -127,6 +127,7 @@ private:
         std::shared_ptr<const PitchTrack> pitch;
         std::shared_ptr<const PreparedSource> source;
         std::shared_ptr<const std::vector<Note>> notes;
+        std::shared_ptr<const std::vector<SourceRange>> removed;
         double offset = 0.0;
         double loTime = 0.0, hiTime = 0.0; // extent of the track's material on the timeline at the last sync
         std::set<std::int64_t> dirty;

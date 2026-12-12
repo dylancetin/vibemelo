@@ -67,6 +67,7 @@ juce::Result renderOffline (const Document& doc, TrackId trackId, double sampleR
             RenderRequest request;
             request.source = item.source.get();
             request.notes = &item.track->notes;
+            request.removedSource = &item.track->removedSource;
             request.trackOffset = item.track->offset;
             request.startTime = double (pos) / sampleRate;
             request.endTime = double (pos + n) / sampleRate;

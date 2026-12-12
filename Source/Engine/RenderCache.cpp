@@ -251,6 +251,7 @@ bool RenderManager::sync (const Document& doc, const std::vector<TrackRange>& di
             s.offset = t.offset;
             if (s.notes == nullptr || ! notesEqual (*s.notes, t.notes))
                 s.notes = std::make_shared<const std::vector<Note>> (t.notes);
+            s.removed = std::make_shared<const std::vector<SourceRange>> (t.removedSource);
 
             if (s.audio == nullptr || s.pitch == nullptr) continue;
 
@@ -397,6 +398,7 @@ void RenderManager::run (Slot& slot)
         const auto cache = best->cache;
         const auto source = best->source;
         const auto notes = best->notes;
+        const auto removed = best->removed;
         const double offset = best->offset;
         lock.unlock();
 
@@ -404,6 +406,7 @@ void RenderManager::run (Slot& slot)
         RenderRequest request;
         request.source = source.get();
         request.notes = notes.get();
+        request.removedSource = removed.get();
         request.trackOffset = offset;
         request.startTime = double (bestBlock) * double (TrackCache::blockSize) / sr;
         request.endTime = double (bestBlock + 1) * double (TrackCache::blockSize) / sr;

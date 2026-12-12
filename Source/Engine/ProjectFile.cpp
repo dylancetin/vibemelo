@@ -253,6 +253,7 @@ void putNote (juce::OutputStream& out, const Note& n)
         r.writeFloat (n.fadeOut);
         r.writeFloat (n.attackSpeed);
         r.writeBool (n.muted);
+        r.writeBool (n.pitchEditedByHand);
     });
 }
 
@@ -285,6 +286,7 @@ Note getNote (In r)
     n.fadeOut = r.f32();
     n.attackSpeed = r.f32();
     n.muted = r.boolean();
+    n.pitchEditedByHand = r.boolean();
     return n;
 }
 } // namespace
@@ -409,6 +411,8 @@ void writeProject (const ProjectData& project, juce::MemoryBlock& dest, AudioBlo
                 });
                 r.writeInt (int (t.notes.size()));
                 for (const auto& n : t.notes) putNote (r, n);
+                r.writeInt (int (t.removedSource.size()));
+                for (const auto& x : t.removedSource) { r.writeDouble (x.start); r.writeDouble (x.end); }
             });
     });
 
@@ -613,6 +617,11 @@ juce::Result readProject (const void* data, std::size_t size, ProjectData& dest)
                 if (extra.sourceFile.isNotEmpty() || ! extra.material.empty()) project.state.extras[t.id] = extra;
             }
             for (auto n = r.count (8); n > 0; --n) t.notes.push_back (getNote (r.block()));
+            for (auto n = r.count (16); n > 0; --n)
+            {
+                const double a = r.f64(), b = r.f64();
+                t.addRemovedSource (a, b);
+            }
             doc.tracks.push_back (std::move (t));
         }
     }
