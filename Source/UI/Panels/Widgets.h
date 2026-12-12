@@ -155,6 +155,7 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    void enablementChanged() override { repaint(); }
 
 private:
     struct Row
