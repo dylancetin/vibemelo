@@ -1,0 +1,39 @@
+// Resynthesis entry points (contract). Implementations live in Source/Core/DSP.
+#pragma once
+#include "Core/Model/Types.h"
+#include <functional>
+
+namespace vm
+{
+/** Opaque per-track data the renderer precomputes once from the source audio and its analysis
+    (pitch marks, envelopes, ...). Immutable and safe to share between threads. */
+struct PreparedSource;
+
+/** Blocking; call on a worker thread when a track is analysed. */
+std::shared_ptr<const PreparedSource> prepareSource (std::shared_ptr<const AudioData>, std::shared_ptr<const PitchTrack>);
+
+struct RenderRequest
+{
+    const PreparedSource* source = nullptr;
+    const std::vector<Note>* notes = nullptr; // the track's notes (sorted by start, non-overlapping)
+    double trackOffset = 0.0;                 // Track::offset
+    double startTime = 0.0;                   // timeline range to render, seconds
+    double endTime = 0.0;
+    double sampleRate = 44100.0;              // output sample rate (may differ from the source's)
+};
+
+/**
+    Renders the timeline range of one track with all note edits applied, pre track gain / pan / mute.
+    out gets one vector per source channel, each round ((endTime - startTime) * sampleRate) samples.
+
+    Requirements:
+      - Deterministic and chunk-independent: rendering [a,b) and [b,c) separately and concatenating gives
+        the same samples as rendering [a,c) at once. The engine re-renders only the ranges an edit touched.
+      - Unedited notes reproduce the source (near bit-exact), so loading a file changes nothing audibly.
+      - Timeline ranges not covered by any note play the source audio at its original position, unless that
+        source audio belongs to a note that has been moved / stretched / deleted elsewhere.
+      - shouldCancel is polled regularly; when it returns true the function returns false and out is undefined.
+    Thread-safe, blocking.
+*/
+bool renderTrack (const RenderRequest&, std::vector<std::vector<float>>& out, const std::function<bool()>& shouldCancel = {});
+} // namespace vm

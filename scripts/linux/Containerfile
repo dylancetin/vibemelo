@@ -1,0 +1,11 @@
+# VibeMelo Linux build + headless GUI environment (Ubuntu 24.04)
+FROM docker.io/library/ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential g++ cmake ninja-build ccache git python3 python3-numpy pkg-config ca-certificates curl \
+      xvfb xauth x11-apps x11-utils xdotool imagemagick patchelf file sox \
+      libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev \
+      libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libxcomposite-dev libxrender-dev \
+      libcurl4-openssl-dev libgl1-mesa-dev mesa-common-dev libgl1-mesa-dri \
+      fonts-dejavu-core fonts-inter \
+    && rm -rf /var/lib/apt/lists/*
