@@ -77,16 +77,23 @@ juce_add_plugin(VibeMelo
     COPY_PLUGIN_AFTER_BUILD FALSE
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "VibeMelo records audio you want to edit."
+    DOCUMENT_EXTENSIONS vibemelo # the standalone app opens project files (Finder association via the bundle's Info.plist)
     VST3_CATEGORIES Fx "Pitch Shift"
     AU_MAIN_TYPE kAudioUnitType_Effect)
 
 target_sources(VibeMelo PRIVATE ${VM_ENGINE_SOURCES} ${VM_UI_SOURCES} ${VM_PLUGIN_SOURCES})
-target_compile_definitions(VibeMelo PUBLIC ${VM_JUCE_DEFS})
+# JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP: the standalone is our own application (Source/Standalone), not JUCE's default wrapper.
+target_compile_definitions(VibeMelo PUBLIC ${VM_JUCE_DEFS} JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP=1)
 target_compile_options(VibeMelo PRIVATE ${VM_WARNINGS})
 target_link_libraries(VibeMelo
     PRIVATE vm_core ${VM_ENGINE_JUCE_LIBS} juce::juce_audio_utils juce::juce_audio_devices
             juce::juce_audio_processors juce::juce_gui_basics juce::juce_gui_extra juce::juce_graphics
     PUBLIC  juce::juce_recommended_config_flags juce::juce_recommended_lto_flags)
+
+# The standalone application: compiled into the Standalone target only (not into the plugin formats).
+file(GLOB_RECURSE VM_STANDALONE_SOURCES CONFIGURE_DEPENDS Source/Standalone/*.cpp Source/Standalone/*.h)
+target_sources(VibeMelo_Standalone PRIVATE ${VM_STANDALONE_SOURCES})
+target_compile_options(VibeMelo_Standalone PRIVATE ${VM_WARNINGS})
 
 # ---- vibemelo-cli: headless analyse / edit / render, for scripting and end-to-end checks ---------
 juce_add_console_app(vibemelo-cli PRODUCT_NAME "vibemelo-cli")
