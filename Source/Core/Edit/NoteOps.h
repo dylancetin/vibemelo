@@ -131,8 +131,9 @@ EditResult splitNote (Document&, TrackId, NoteId, double timelineTime);
 
 /** Merges each run of selected notes that are neighbours in the track into one note (the first keeps its id
     and edit parameters; the others are in result.removed). Two notes can be merged if the second continues
-    the source audio where the first ends; differently stretched parts keep their timing through a time
-    handle at the former boundary. Pairs that cannot be merged are left alone. */
+    the source audio where the first ends, or lies later in it with a pause between them on the timeline as
+    well (the pause is kept as it is); differently stretched parts keep their timing through time handles at
+    the former boundary. Pairs that cannot be merged (notes moved out of their source order) are left alone. */
 EditResult mergeNotes (Track&, const NoteIds&);
 /** True if mergeNotes would join these two notes (left must directly precede right). */
 bool canMerge (const Track&, NoteId left, NoteId right);

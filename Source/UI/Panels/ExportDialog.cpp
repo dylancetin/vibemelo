@@ -194,7 +194,7 @@ private:
         }
         else if (engine.projectFile() != juce::File())
             name = engine.projectFile().getFileNameWithoutExtension();
-        chooser = std::make_unique<juce::FileChooser> ("Export audio", startDirectory().getChildFile (name + "." + extension), "*." + extension);
+        chooser = std::make_unique<juce::FileChooser> ("Export Audio", startDirectory().getChildFile (name + "." + extension), "*." + extension);
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
                               [safe, mode, extension] (const juce::FileChooser& fc)
                               {
@@ -363,4 +363,6 @@ void showExportDialog (AppContext& ctx, juce::Component* anchor)
     }
     showDialog (ctx, std::make_unique<ExportPanel> (ctx), anchor);
 }
+
+bool isExportDialogOpen (AppContext& ctx) { return findDialog (ctx, "export") != nullptr; }
 } // namespace vm::ui

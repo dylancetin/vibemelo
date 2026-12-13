@@ -476,7 +476,11 @@ void Engine::finishJob (const std::shared_ptr<Job>& job)
 {
     const bool cancelled = job->cancel.load() || job->result.cancelled;
     auto& j = *job;
-    if (j.kind == JobInfo::Kind::Import && j.error.isNotEmpty()) importError = j.error;
+    if (j.kind == JobInfo::Kind::Import && j.error.isNotEmpty())
+    {
+        importError = j.error;
+        ++importErrors;
+    }
     else if (j.kind == JobInfo::Kind::Import && ! cancelled) importError.clear();
 
     if (cancelled || j.error.isNotEmpty())
@@ -1316,6 +1320,11 @@ bool Engine::startExport (const ExportOptions& options)
         }, &sourceCache);
         exportDone.store (true);
     });
+    // Tell the listeners now: a short export may be over before update() next looks, and they would otherwise
+    // never see it running (and so never notice that it finished).
+    sentExporting = true;
+    sentExportProgress = 0.0f;
+    theSession.notify ([] (SessionListener& l) { l.exportProgressChanged(); });
     return true;
 }
 

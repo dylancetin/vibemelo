@@ -80,7 +80,7 @@ private:
     juce::Component& owner;
     std::unique_ptr<juce::FileChooser> chooser;
     std::set<std::uint64_t> pendingImports;
-    juce::String reportedImportError;
+    int reportedImportErrors = 0;
     bool wasExporting = false;
     bool detectingTempo = false;
     std::shared_ptr<bool> alive = std::make_shared<bool> (true);

@@ -265,7 +265,16 @@ void Session::setActiveTrack (TrackId id)
 {
     if (id == current.activeTrack || document().findTrack (id) == nullptr) return;
     current.activeTrack = id;
+    // Editing always refers to the active track: notes selected on the track that was active do not stay
+    // selected behind the user's back.
+    std::set<NoteId> kept;
+    if (const auto* t = document().findTrack (id))
+        for (const auto& n : t->notes)
+            if (current.selection.count (n.id) != 0) kept.insert (n.id);
+    const bool selectionChangedNow = kept.size() != current.selection.size();
+    current.selection = std::move (kept);
     listeners.call ([] (SessionListener& l) { l.activeTrackChanged(); });
+    if (selectionChangedNow) listeners.call ([] (SessionListener& l) { l.selectionChanged(); });
 }
 
 void Session::setSelection (std::set<NoteId> ids)

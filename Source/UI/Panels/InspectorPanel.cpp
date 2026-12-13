@@ -170,7 +170,7 @@ struct InspectorPanel::Impl : public SessionListener
             const auto wanted = Algorithm (id - 1);
             if (wanted != t->algorithm && t->audio != nullptr) engine.reanalyse (t->id, wanted);
         };
-        reanalyse.setButtonText ("Redo");
+        reanalyse.setButtonText ("Analyse Again");
         reanalyse.setTooltip ("Detects the notes again with the chosen algorithm. Note edits are lost (undoable).");
         reanalyse.onClick = [this]
         {
@@ -229,7 +229,8 @@ struct InspectorPanel::Impl : public SessionListener
         trackForm.addRow ("Playback", { &mute, &solo, &reference }, { 1.0f, 1.0f, 0.9f });
         trackForm.addSpace (2);
         trackForm.addRow ("Algorithm", { &algorithm });
-        trackForm.addRow ("Analysis", { &analysis, &reanalyse }, { 1.0f, 0.42f });
+        trackForm.addRow ("Analysis", { &analysis });
+        trackForm.addRow ({}, { &reanalyse });
         trackForm.addRow ("File", { &file });
         trackForm.addRow ("Length", { &length });
     }
@@ -645,18 +646,18 @@ struct InspectorPanel::Impl : public SessionListener
         const auto& sel = session.selection();
         std::vector<const Note*> all, pitched;
         int sibilant = 0, noise = 0, edited = 0, mutedCount = 0;
-        if (! sel.empty())
-            for (const auto& t : doc.tracks)
-                for (const auto& n : t.notes)
-                    if (sel.count (n.id) != 0)
-                    {
-                        all.push_back (&n);
-                        if (n.kind == NoteKind::Pitched) pitched.push_back (&n);
-                        else if (n.kind == NoteKind::Sibilant) ++sibilant;
-                        else ++noise;
-                        if (n.isEdited (t.offset)) ++edited;
-                        if (n.muted) ++mutedCount;
-                    }
+        // the selected notes of the active track: the same notes the toolbar, the menus and the note editor work on
+        if (const auto* active = session.activeTrack(); active != nullptr && ! sel.empty())
+            for (const auto& n : active->notes)
+                if (sel.count (n.id) != 0)
+                {
+                    all.push_back (&n);
+                    if (n.kind == NoteKind::Pitched) pitched.push_back (&n);
+                    else if (n.kind == NoteKind::Sibilant) ++sibilant;
+                    else ++noise;
+                    if (n.isEdited (active->offset)) ++edited;
+                    if (n.muted) ++mutedCount;
+                }
 
         const bool any = ! all.empty();
         notesForm.setEnabled (any);

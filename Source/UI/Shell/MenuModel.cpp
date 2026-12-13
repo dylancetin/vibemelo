@@ -5,7 +5,7 @@ namespace vm::ui
 {
 MenuModel::MenuModel (AppContext& c, ShellActions& a) : ctx (c), actions (a) {}
 
-juce::StringArray MenuModel::getMenuBarNames() { return { "File", "Edit", "Notes", "View", "Track", "Help" }; }
+juce::StringArray MenuModel::getMenuBarNames() { return { "File", "Edit", "Notes", "View", "Transport", "Track", "Help" }; }
 
 void MenuModel::addCommand (juce::PopupMenu& menu, Commands& commands, Command c, const juce::String& nameOverride)
 {
@@ -134,22 +134,20 @@ juce::PopupMenu MenuModel::getMenuForIndex (int index, const juce::String&)
             add ({ C::ZoomInTime, C::ZoomOutTime, C::ZoomInPitch, C::ZoomOutPitch });
             m.addSeparator();
             add ({ C::ZoomToFit, C::ZoomToSelection });
+            break;
+
+        case 4: // Transport
+            add ({ C::PlayStop, C::Stop, C::GoToStart, C::GoToEnd });
             m.addSeparator();
+            add ({ C::ToggleCycle, C::CycleFromSelection });
+            if (! ctx.standalone)
             {
-                juce::PopupMenu transport;
-                for (const auto c : { C::PlayStop, C::GoToStart, C::GoToEnd }) addCommand (transport, cmd, c);
-                transport.addSeparator();
-                for (const auto c : { C::ToggleCycle, C::CycleFromSelection }) addCommand (transport, cmd, c);
-                if (! ctx.standalone)
-                {
-                    transport.addSeparator();
-                    addCommand (transport, cmd, C::ToggleTransfer);
-                }
-                m.addSubMenu ("Transport", transport);
+                m.addSeparator();
+                add ({ C::ToggleTransfer });
             }
             break;
 
-        case 4: // Track
+        case 5: // Track
             add ({ C::AddTrack, C::RemoveTrack });
             m.addSeparator();
             m.addSubMenu ("Algorithm", algorithmMenu (cmd), ctx.activeTrack() != nullptr);
@@ -159,7 +157,7 @@ juce::PopupMenu MenuModel::getMenuForIndex (int index, const juce::String&)
             add ({ C::DetectKey, C::DetectChords, C::DetectTempo });
             break;
 
-        case 5: // Help
+        case 6: // Help
         {
             juce::PopupMenu::Item shortcuts ("Keyboard Shortcuts");
             shortcuts.itemID = 9003;

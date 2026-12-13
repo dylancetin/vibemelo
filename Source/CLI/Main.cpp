@@ -255,6 +255,10 @@ void printNotes (const Track& t, int limit)
         if (n.gainDb != 0.0f) edits.add ("gain " + juce::String (n.gainDb, 1));
         if (std::abs (n.duration() - n.srcDuration()) > 1.0e-9) edits.add ("stretch x" + juce::String (n.duration() / std::max (1.0e-9, n.srcDuration()), 3));
         else if (std::abs (n.start - (n.srcStart + t.offset)) > 1.0e-9) edits.add ("moved " + juce::String (n.start - n.srcStart - t.offset, 3) + " s");
+        if (n.fadeIn != 0.0f) edits.add ("fade in " + juce::String (juce::roundToInt (n.fadeIn * 1000.0f)) + " ms");
+        if (n.fadeOut != 0.0f) edits.add ("fade out " + juce::String (juce::roundToInt (n.fadeOut * 1000.0f)) + " ms");
+        if (n.attackSpeed != 0.0f) edits.add ("attack " + juce::String (n.attackSpeed, 2));
+        if (! n.timeHandles.empty()) edits.add (juce::String (int (n.timeHandles.size())) + (n.timeHandles.size() == 1 ? " handle" : " handles"));
         if (n.muted) edits.add ("muted");
         const bool pitched = n.kind == NoteKind::Pitched;
         std::printf ("%5d %9.3f %9.3f %8.3f  %-8s %-9s %7s %7s %7s  %s\n", index, n.start, n.end, n.duration(), kindName (n.kind),

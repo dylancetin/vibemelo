@@ -509,3 +509,76 @@ VM_TEST ("export writes readable files of the right length")
     check (background.file, 44100.0, 2, 24, 4.5);
     engine.session().removeListener (&listener);
 }
+
+VM_TEST ("changing the active track drops the other track's notes from the selection")
+{
+    Engine engine (manualOptions());
+    const auto first = engine.addTrack (makeAudio (2.0, 44100.0, 1, 1), "a");
+    const auto second = engine.addTrack (makeAudio (2.0, 44100.0, 1, 3), "b");
+    CHECK (settle (engine));
+    auto& session = engine.session();
+    const auto* a = engine.document().findTrack (first);
+    const auto* b = engine.document().findTrack (second);
+    CHECK (a != nullptr && b != nullptr && ! a->notes.empty() && ! b->notes.empty());
+    if (a == nullptr || b == nullptr || a->notes.empty() || b->notes.empty()) return;
+
+    CountingListener counter;
+    session.addListener (&counter);
+    session.setActiveTrack (first);
+    session.setSelection ({ a->notes[0].id });
+    const int before = counter.selections;
+    session.setActiveTrack (second);
+    CHECK (session.selection().empty());       // nothing of the track now being edited was selected
+    CHECK (counter.selections == before + 1);  // and listeners were told
+
+    // a selection that already belongs to the new active track is kept
+    session.setSelection ({ a->notes[0].id, b->notes[0].id });
+    session.setActiveTrack (first);
+    CHECK (session.selection() == std::set<NoteId> { a->notes[0].id });
+    session.removeListener (&counter);
+}
+
+VM_TEST ("an export that is over before the next update is still reported, start and end")
+{
+    OneTrack f;
+    CHECK (f.ok);
+    CountingListener counter;
+    f.engine.session().addListener (&counter);
+    ExportOptions o;
+    o.file = tempDir().getChildFile ("short-export.wav");
+    CHECK (f.engine.startExport (o));
+    CHECK (counter.exports == 1);       // told at once that an export runs
+    CHECK (f.engine.isExporting());
+    std::this_thread::sleep_for (std::chrono::milliseconds (1500)); // long over; no update() in between
+    f.engine.update();
+    CHECK (! f.engine.isExporting());
+    CHECK (counter.exports >= 2);       // and that it ended
+    CHECK (f.engine.lastExportResult().wasOk());
+    CHECK (o.file.existsAsFile());
+    f.engine.session().removeListener (&counter);
+}
+
+VM_TEST ("failed imports are counted, so an old error is not mistaken for a new one")
+{
+    Engine engine (manualOptions());
+    const auto good = tempDir().getChildFile ("count-good.wav"), bad = tempDir().getChildFile ("count-bad.wav");
+    CHECK (writeAudioFile (good, *makeAudio (1.5, 44100.0, 1, 2), AudioFileFormat::Wav, 16).wasOk());
+    bad.replaceWithText ("this is not audio");
+    CHECK (engine.importErrorCount() == 0);
+    engine.importFile (bad);
+    CHECK (settle (engine));
+    CHECK (engine.importErrorCount() == 1 && engine.lastImportError().isNotEmpty());
+
+    // a cancelled import neither clears the old text nor counts as a new failure
+    const auto job = engine.importFile (good);
+    engine.cancelJob (job);
+    CHECK (settle (engine));
+    CHECK (engine.importErrorCount() == 1);
+
+    engine.importFile (bad);
+    CHECK (settle (engine));
+    CHECK (engine.importErrorCount() == 2);
+    engine.importFile (good);
+    CHECK (settle (engine));
+    CHECK (engine.importErrorCount() == 2 && engine.lastImportError().isEmpty());
+}

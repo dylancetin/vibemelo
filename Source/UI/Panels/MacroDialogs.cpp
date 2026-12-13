@@ -211,7 +211,7 @@ private:
 class LevelingPanel final : public MacroPanel
 {
 public:
-    explicit LevelingPanel (AppContext& c) : MacroPanel (c, "Leveling", "Leveling")
+    explicit LevelingPanel (AppContext& c) : MacroPanel (c, "Level Notes", "Level Notes")
     {
         configurePercentSlider (quietUp, 0.0, 100.0, 0.0);
         configurePercentSlider (loudDown, 0.0, 100.0, 0.0);

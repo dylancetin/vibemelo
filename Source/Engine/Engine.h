@@ -107,6 +107,9 @@ public:
     bool isTrackBusy (TrackId) const;
     /** Message of the most recent failed import ("" if the last one succeeded). */
     juce::String lastImportError() const { return importError; }
+    /** Number of imports that have failed so far. lastImportError() keeps its text until an import succeeds, so
+        compare this count to tell a new failure from an old one. */
+    int importErrorCount() const noexcept { return importErrors; }
 
     // ---- rendering ---------------------------------------------------------------------------------
 
@@ -217,7 +220,8 @@ public:
     // ---- export (message thread) ---------------------------------------------------------------------------
 
     /** Renders the current document to a file in the background. One export at a time: returns false if one
-        is running. Listeners get exportProgressChanged while it runs and once when it has finished. */
+        is running. Listeners get exportProgressChanged at once (from inside this call), while it runs and once
+        when it has finished, however short the export is. */
     bool startExport (const ExportOptions&);
     void cancelExport();
     bool isExporting() const noexcept { return exportRunning.load(); }
@@ -264,6 +268,7 @@ private:
     std::set<TrackId> analysisCancelled;
     std::uint64_t nextJobId = 1;
     juce::String importError;
+    int importErrors = 0;
     juce::File currentFile;
     std::unique_ptr<PassAssembly> assembly;
     std::uint64_t auditionSerial = 0;

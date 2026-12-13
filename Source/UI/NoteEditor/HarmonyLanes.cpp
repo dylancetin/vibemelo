@@ -193,7 +193,7 @@ void ChordLane::paint (juce::Graphics& g)
             // the label stays in view while its chord is partly scrolled out
             const float left = std::max (cell.getX(), 0.0f) + 6.0f;
             g.drawText (prettyAccidentals (edit::formatChord (doc.chords[i], &doc.scale)), juce::Rectangle<float> (left, cell.getY(), cell.getRight() - left - 3.0f, cell.getHeight()),
-                        juce::Justification::centredLeft, false);
+                        juce::Justification::centredLeft, true); // "Cd" for a cut-off "Cdim" would read as another chord
         }
     }
 
