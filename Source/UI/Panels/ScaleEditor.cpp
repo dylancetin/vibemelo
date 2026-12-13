@@ -136,7 +136,7 @@ public:
 class ScaleEditorPanel final : public DialogPanel
 {
 public:
-    explicit ScaleEditorPanel (AppContext& c) : DialogPanel (c, "Key, Scale and Tuning")
+    explicit ScaleEditorPanel (AppContext& c) : DialogPanel (c, "Key and Scale")
     {
         addAndMakeVisible (form);
         form.labelWidth = 92;

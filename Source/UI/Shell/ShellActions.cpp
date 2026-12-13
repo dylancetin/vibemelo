@@ -652,7 +652,7 @@ void ShellActions::registerCommands()
     cmd.set (C::MergeNotes, [this]
     {
         if (! editSelection ("Merge Notes", [] (Document&, Track& t, const edit::NoteIds& ids) { return edit::mergeNotes (t, ids); }))
-            status ("Select neighbouring notes that continue the same audio to merge them");
+            status ("These notes cannot be merged: select neighbouring notes that are still in their original order");
     }, [this] { return ctx.selectedNotes().size() >= 2 && hasSelection(); });
     cmd.set (C::ToggleMute, [this] { editSelection ("Mute Notes", [] (Document&, Track& t, const edit::NoteIds& ids) { return edit::toggleMuted (t, ids); }); },
              selection);

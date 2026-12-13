@@ -177,27 +177,6 @@ std::vector<float> displayPitches (const Track& t)
     return out;
 }
 
-juce::String toolName (Tool t)
-{
-    switch (t)
-    {
-        case Tool::Main: return "Main";
-        case Tool::Pitch: return "Pitch";
-        case Tool::PitchModulation: return "Pitch Modulation";
-        case Tool::PitchDrift: return "Pitch Drift";
-        case Tool::Formant: return "Formants";
-        case Tool::Amplitude: return "Amplitude";
-        case Tool::Fade: return "Fades";
-        case Tool::Timing: return "Timing";
-        case Tool::TimeHandle: return "Time Handles";
-        case Tool::AttackSpeed: return "Attack Speed";
-        case Tool::Separation: return "Note Separation";
-        case Tool::Scroll: return "Scroll";
-        case Tool::Zoom: return "Zoom";
-    }
-    return {};
-}
-
 juce::String prettyAccidentals (const std::string& s)
 {
     juce::String out;

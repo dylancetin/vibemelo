@@ -1,5 +1,6 @@
 // NoteCanvas: notifications, hit testing, tools, selection, keyboard, context menu.
 #include "UI/NoteEditor/NoteCanvas.h"
+#include "UI/Shell/CommandInfo.h"
 
 namespace vm::ui::noteeditor
 {
@@ -953,18 +954,20 @@ void NoteCanvas::showContextMenu (const Hit& hit)
         for (const auto& e : entries)
         {
             if (! ctx.commands.has (e.command)) continue;
-            m.addItem (kCommandBase + int (e.command), e.name, ctx.commands.isEnabled (e.command), ctx.commands.isTicked (e.command));
+            // the names of the main menu, so that one command is called the same everywhere
+            m.addItem (kCommandBase + int (e.command), e.name != nullptr ? juce::String (e.name) : commandName (e.command),
+                       ctx.commands.isEnabled (e.command), ctx.commands.isTicked (e.command));
             ++added;
         }
         return added;
     };
 
-    if (add (menu, { { Command::Cut, "Cut" }, { Command::Copy, "Copy" }, { Command::Paste, "Paste" }, { Command::Delete, "Delete" } }) > 0) menu.addSeparator();
+    if (add (menu, { { Command::Cut, nullptr }, { Command::Copy, nullptr }, { Command::Paste, nullptr }, { Command::Delete, nullptr } }) > 0) menu.addSeparator();
 
-    int selectItems = add (menu, { { Command::SelectAll, "Select All" } });
+    int selectItems = add (menu, { { Command::SelectAll, nullptr } });
     juce::PopupMenu special;
-    if (add (special, { { Command::SelectSamePitch, "Same Pitch" }, { Command::SelectSamePitchClass, "Same Pitch in All Octaves" },
-                        { Command::SelectEdited, "Edited Notes" }, { Command::InvertSelection, "Invert Selection" }, { Command::DeselectAll, "Deselect All" } }) > 0)
+    if (add (special, { { Command::SelectSamePitch, nullptr }, { Command::SelectSamePitchClass, nullptr },
+                        { Command::SelectEdited, nullptr }, { Command::InvertSelection, nullptr }, { Command::DeselectAll, nullptr } }) > 0)
     {
         menu.addSubMenu ("Select Special", special);
         ++selectItems;
@@ -976,19 +979,19 @@ void NoteCanvas::showContextMenu (const Hit& hit)
     if (onNote)
     {
         menu.addItem (kSplitHere, "Split Here");
-        menu.addItem (kSnapPitch, "Snap Pitch to Grid");
+        menu.addItem (kSnapPitch, "Snap Pitch");
         noteItems += 2;
     }
-    noteItems += add (menu, { { Command::SplitAtPlayhead, "Split at Playhead" }, { Command::MergeNotes, "Merge Notes" }, { Command::ToggleMute, "Mute / Unmute" } });
+    noteItems += add (menu, { { Command::SplitAtPlayhead, nullptr }, { Command::MergeNotes, nullptr }, { Command::ToggleMute, nullptr } });
     juce::PopupMenu reset;
-    if (add (reset, { { Command::ResetPitchCenter, "Pitch" }, { Command::ResetPitchModulation, "Pitch Modulation" }, { Command::ResetPitchDrift, "Pitch Drift" },
-                      { Command::ResetFormants, "Formants" }, { Command::ResetAmplitude, "Level" }, { Command::ResetFades, "Fades" },
-                      { Command::ResetTiming, "Timing" }, { Command::ResetTimeHandles, "Time Handles" }, { Command::ResetAttackSpeed, "Attack Speed" } }) > 0)
+    if (add (reset, { { Command::ResetPitchCenter, nullptr }, { Command::ResetPitchModulation, nullptr }, { Command::ResetPitchDrift, nullptr },
+                      { Command::ResetFormants, nullptr }, { Command::ResetAmplitude, nullptr }, { Command::ResetFades, nullptr },
+                      { Command::ResetTiming, nullptr }, { Command::ResetTimeHandles, nullptr }, { Command::ResetAttackSpeed, nullptr } }) > 0)
     {
         if (ctx.commands.has (Command::ResetAll))
         {
             reset.addSeparator();
-            add (reset, { { Command::ResetAll, "All Edits" } });
+            add (reset, { { Command::ResetAll, nullptr } });
         }
         menu.addSubMenu ("Reset", reset);
         ++noteItems;
@@ -996,14 +999,14 @@ void NoteCanvas::showContextMenu (const Hit& hit)
     else noteItems += add (menu, { { Command::ResetAll, "Reset All Edits" } });
     if (noteItems > 0) menu.addSeparator();
 
-    if (add (menu, { { Command::ZoomToSelection, "Zoom to Selection" }, { Command::ZoomToFit, "Zoom to Fit" } }) > 0) menu.addSeparator();
+    if (add (menu, { { Command::ZoomToSelection, nullptr }, { Command::ZoomToFit, nullptr } }) > 0) menu.addSeparator();
 
     juce::PopupMenu tools;
     for (const auto t : { Tool::Main, Tool::Pitch, Tool::PitchModulation, Tool::PitchDrift, Tool::Formant, Tool::Amplitude, Tool::Fade, Tool::Timing,
                           Tool::TimeHandle, Tool::AttackSpeed, Tool::Separation, Tool::Scroll, Tool::Zoom })
     {
         if (t == Tool::Scroll) tools.addSeparator();
-        tools.addItem (kToolBase + int (t), toolName (t), true, ctx.view.tool == t);
+        tools.addItem (kToolBase + int (t), ui::toolName (t), true, ctx.view.tool == t);
     }
     menu.addSubMenu ("Tool", tools);
 

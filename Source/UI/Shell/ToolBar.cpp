@@ -344,7 +344,8 @@ void ToolBar::updateFields()
             for (const auto* n : notes)
                 if (std::abs (binding->value (*track, *n) - first) > 1.0e-4) mixed = true;
         field.setActive (true);
-        field.setValueText (binding->format (first), mixed);
+        // several notes with different values: say so, as the inspector does (a drag still moves them all together)
+        field.setValueText (mixed ? juce::String ("mixed") : binding->format (first), mixed);
     }
 }
 

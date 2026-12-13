@@ -65,7 +65,6 @@ void constrainView (AppContext&, double canvasWidth, double canvasHeight);
     pitched neighbour. One entry per note of the track. */
 std::vector<float> displayPitches (const Track&);
 
-juce::String toolName (Tool);
 /** "A3 +12 ct". */
 juce::String pitchReadout (const Document&, double midi);
 /** "♯" / "♭" in place of the ASCII accidentals of the edit layer. */
