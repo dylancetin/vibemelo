@@ -65,6 +65,7 @@ endif()
 juce_add_plugin(VibeMelo
     PRODUCT_NAME "VibeMelo"
     COMPANY_NAME "VibeMelo"
+    ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Logo/vibemelo-app-icon-1024.png"
     BUNDLE_ID "com.vibemelo.VibeMelo"
     PLUGIN_MANUFACTURER_CODE Vbml
     PLUGIN_CODE Vmel

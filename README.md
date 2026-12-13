@@ -1,4 +1,9 @@
-# VibeMelo
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Resources/Logo/vibemelo-logo-dark.svg">
+    <img src="Resources/Logo/vibemelo-logo-light.svg" alt="VibeMelo" height="72">
+  </picture>
+</h1>
 
 Note-based pitch and time editor for recorded audio. A recording (vocals first) is analysed into notes shown on a
 pitch/time grid; each note's pitch, vibrato, drift, formants, level and timing can be edited and is resynthesised
@@ -69,3 +74,10 @@ See `CLAUDE.md` for the source layout, the build scripts and the project rules.
 
 JUCE is used under its AGPLv3 option unless you hold a commercial JUCE licence; distributing binaries means
 complying with one or the other.
+
+## Logo
+
+`Resources/Logo/` holds the logo. The SVGs are the sources: `vibemelo-icon.svg` (square tile),
+`vibemelo-app-icon.svg` (tile with margin and shadow, used as the app icon via `ICON_BIG`), and
+`vibemelo-logo-dark.svg` / `vibemelo-logo-light.svg` (tile plus wordmark for dark / light backgrounds; the
+lettering is converted to outlines, so no font is needed). The PNGs are renders of those SVGs.
