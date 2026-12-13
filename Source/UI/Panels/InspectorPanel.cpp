@@ -809,7 +809,7 @@ struct InspectorPanel::Impl : public SessionListener
                     lo = juce::jmin (lo, t.bpm);
                     hi = juce::jmax (hi, t.bpm);
                 }
-                tempo.setText (text::number (lo, 0) + dash + text::number (hi, 0) + " bpm");
+                tempo.setText (text::number (lo, 0) + dash + text::number (hi, 0)); // "96-120": the tempo changes over time
             }
         }
         const auto& sigs = doc.tempo.signatures;

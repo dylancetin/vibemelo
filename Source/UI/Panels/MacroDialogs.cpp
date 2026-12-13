@@ -108,7 +108,7 @@ public:
 
         centre.onValueChange = drift.onValueChange = [this] { settingsChanged(); };
         snap.onChange = includeHand.onClick = [this] { if (isPreviewing()) settingsChanged(); };
-        setFooterText (scope.pitched == scope.notes ? juce::String() : juce::String (scope.pitched) + " pitched");
+        setFooterText (scope.pitched == scope.notes ? juce::String() : juce::String (scope.pitched) + " of " + juce::String (scope.notes) + " are pitched");
         ready();
     }
     juce::String kind() const override { return "correctPitch"; }

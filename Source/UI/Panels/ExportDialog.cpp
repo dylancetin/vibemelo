@@ -150,7 +150,12 @@ private:
         if (last.isDirectory()) return last;
         const auto project = engine.projectFile();
         if (project.existsAsFile()) return project.getParentDirectory();
-        return juce::File::getSpecialLocation (juce::File::userMusicDirectory);
+        for (const auto type : { juce::File::userMusicDirectory, juce::File::userDocumentsDirectory })
+        {
+            const auto dir = juce::File::getSpecialLocation (type);
+            if (dir.isDirectory()) return dir;
+        }
+        return juce::File::getSpecialLocation (juce::File::userHomeDirectory);
     }
 
     void okPressed() override
