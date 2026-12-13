@@ -9,7 +9,7 @@ namespace vm
 namespace
 {
 // Track colours handed out to new tracks (ARGB), VibeMelo's own palette.
-constexpr std::uint32_t trackColours[] = { 0xffe8a33d, 0xff4fb6c8, 0xffd9668c, 0xff8ccf6a, 0xff9d86e0, 0xffe07a4e, 0xff5c9fe6, 0xffcfc556 };
+constexpr std::uint32_t trackColours[] = { 0xff35d0ba, 0xff60a5fa, 0xffa78bfa, 0xfff472b6, 0xfffbbf24, 0xff86efac, 0xfffb923c, 0xff94a3b8 };
 
 constexpr double nan = std::numeric_limits<double>::quiet_NaN();
 

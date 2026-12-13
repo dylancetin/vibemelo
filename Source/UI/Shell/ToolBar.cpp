@@ -1,3 +1,4 @@
+#include "UI/NoteEditor/EditorCommon.h"
 #include "ToolBar.h"
 #include "UI/Panels/Dialogs.h"
 
@@ -411,20 +412,21 @@ void ToolBar::wireField (ValueField& field, int index)
 void ToolBar::showPitchSnapMenu()
 {
     juce::PopupMenu m;
-    const auto current = ctx.session.snap().pitchSnap;
-    const auto add = [&] (const char* name, PitchSnap mode)
+    // The chord mode lives in the note editor's state next to the session's setting, so go through its helpers.
+    const auto current = noteeditor::pitchSnapMode (ctx);
+    const auto add = [&] (const char* name, edit::PitchSnap mode)
     {
         m.addItem (name, true, current == mode, [this, mode]
         {
-            auto snap = ctx.session.snap();
-            snap.pitchSnap = mode;
-            ctx.session.setSnap (snap);
+            noteeditor::setPitchSnapMode (ctx, mode);
+            refresh();
         });
     };
     m.addSectionHeader ("Pitch snap");
-    add ("No Snap", PitchSnap::Off);
-    add ("Semitones", PitchSnap::Semitone);
-    add ("Scale Notes", PitchSnap::Scale);
+    add ("No Snap", edit::PitchSnap::Off);
+    add ("Semitones", edit::PitchSnap::Semitone);
+    add ("Scale Notes", edit::PitchSnap::Scale);
+    add ("Chord Tones", edit::PitchSnap::ChordTones);
     m.addSeparator();
     juce::PopupMenu::Item item (commandName (Command::EditScale));
     item.itemID = 1;
@@ -470,7 +472,10 @@ void ToolBar::refresh()
     audition.setToggleState (ctx.view.auditionOnEdit, juce::dontSendNotification);
 
     const auto& snap = ctx.session.snap();
-    pitchSnap.setText (snap.pitchSnap == PitchSnap::Off ? "No Snap" : (snap.pitchSnap == PitchSnap::Scale ? "Scale" : "Semitones"));
+    const auto pitchMode = noteeditor::pitchSnapMode (ctx);
+    pitchSnap.setText (pitchMode == edit::PitchSnap::Off ? "No Snap"
+                       : pitchMode == edit::PitchSnap::Scale ? "Scale"
+                       : pitchMode == edit::PitchSnap::Semitone ? "Semitones" : "Chord");
     pitchSnap.setDimmed (snap.pitchSnap == PitchSnap::Off);
     juce::String gridText = "Off";
     if (snap.timeSnap)

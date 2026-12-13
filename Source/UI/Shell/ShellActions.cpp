@@ -1,3 +1,4 @@
+#include "UI/NoteEditor/EditorCommon.h"
 #include "ShellActions.h"
 #include "Core/Analysis/Analysis.h"
 #include "Engine/AudioFileIO.h"
@@ -655,7 +656,7 @@ void ShellActions::registerCommands()
 
     const auto nudge = [this] (int steps)
     {
-        const auto snap = editPitchSnap (ctx.session.snap().pitchSnap);
+        const auto snap = noteeditor::pitchSnapMode (ctx);
         editSelection (steps > 0 ? "Pitch Up" : "Pitch Down",
                        [=] (Document& d, Track& t, const edit::NoteIds& ids) { return edit::nudgePitch (d, t, ids, steps, snap); });
     };
