@@ -170,7 +170,7 @@ void EmptyState::resized()
 void EmptyState::paint (juce::Graphics& g)
 {
     const auto bounds = getLocalBounds().toFloat();
-    g.setColour (theme::panel.withAlpha (0.94f));
+    g.setColour (theme::panel); // opaque: the note canvas behind shows its own hint for an empty project
     g.fillRoundedRectangle (bounds, 10.0f);
     g.setColour (dragActive ? theme::accent : theme::outline.brighter (0.1f));
     g.drawRoundedRectangle (bounds.reduced (0.5f), 10.0f, dragActive ? 1.5f : 1.0f);

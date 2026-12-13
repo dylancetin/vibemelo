@@ -140,6 +140,7 @@ ShellActions::ShellActions (AppContext& c, juce::Component& o) : ctx (c), owner 
 {
     ctx.session.addListener (this);
     wasExporting = ctx.engine.isExporting();
+    reportedImportErrors = ctx.engine.importErrorCount();
 }
 
 ShellActions::~ShellActions()
@@ -487,7 +488,6 @@ void ShellActions::importAudio()
 void ShellActions::importFiles (const juce::Array<juce::File>& files)
 {
     juce::StringArray rejected;
-    reportedImportError.clear();
     for (const auto& file : files)
     {
         if (isImportableFile (file))
@@ -524,9 +524,10 @@ void ShellActions::analysisProgressChanged()
     }
     if (finished)
     {
-        const auto error = ctx.engine.lastImportError();
-        if (error.isNotEmpty() && error != reportedImportError) showError ("Could not import audio", error);
-        reportedImportError = error;
+        // only a failure that happened since the last look: the engine keeps the text of an old one
+        const int failures = ctx.engine.importErrorCount();
+        if (failures != reportedImportErrors) showError ("Could not import audio", ctx.engine.lastImportError());
+        reportedImportErrors = failures;
     }
 }
 
@@ -536,7 +537,9 @@ void ShellActions::exportProgressChanged()
     if (wasExporting && ! exporting)
     {
         const auto result = ctx.engine.lastExportResult();
-        if (result.failed()) showError ("Could not export audio", result.getErrorMessage());
+        // the export dialog reports the outcome itself; say it here only when it has been closed meanwhile
+        if (isExportDialogOpen (ctx)) {}
+        else if (result.failed()) showError ("Could not export audio", result.getErrorMessage());
         else status ("Export finished");
     }
     wasExporting = exporting;

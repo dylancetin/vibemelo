@@ -12,6 +12,8 @@ void showSibilantBalanceDialog (AppContext&, juce::Component* anchor);
 void showScaleEditor (AppContext&, juce::Component* anchor);   // key, scale, tuning system, reference pitch
 void showTempoDialog (AppContext&, juce::Component* anchor);   // tempo and time signature
 void showExportDialog (AppContext&, juce::Component* anchor);  // what to export, format, sample rate, bit depth, then a file chooser
+/** True while the export dialog of this editor is open (it shows the progress and the outcome itself). */
+bool isExportDialogOpen (AppContext&);
 /** Closes any open dialog (called when the editor is destroyed). */
 void closeAllDialogs();
 } // namespace vm::ui

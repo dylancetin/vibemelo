@@ -6,10 +6,16 @@ namespace vm::ui
 {
 namespace
 {
+/** (juce::String (double, 0) means "as many decimals as it takes", not "none") */
+juce::String plainText (double v, int decimals)
+{
+    return decimals > 0 ? juce::String (v, decimals) : juce::String (juce::int64 (std::llround (v)));
+}
+
 juce::String signedText (double v, int decimals, const char* unit)
 {
     const double rounded = std::round (v * std::pow (10.0, decimals)) / std::pow (10.0, decimals);
-    return (rounded > 0.0 ? "+" : "") + juce::String (rounded == 0.0 ? 0.0 : rounded, decimals) + " " + unit;
+    return (rounded > 0.0 ? "+" : "") + plainText (rounded == 0.0 ? 0.0 : rounded, decimals) + " " + unit;
 }
 
 bool parseNumber (const juce::String& text, double& out)
@@ -159,7 +165,7 @@ void ToolBar::rebuildBindings()
         b.value = [field, scale] (const Track&, const Note& n) { return double (n.*field) * scale; };
         b.format = [decimals, unit, showSign] (double v)
         {
-            return showSign ? signedText (v, decimals, unit) : juce::String (v, decimals) + " " + unit;
+            return showSign ? signedText (v, decimals, unit) : plainText (v, decimals) + " " + unit;
         };
         b.parse = number;
         b.dragDelta = [perStep] (double steps) { return steps * perStep; };
@@ -529,7 +535,7 @@ void ToolBar::resized()
 
     // value fields take what is left (within limits), then the macros
     const int macros = 3 * 28 + 2 * 3;
-    const int fieldWidth = juce::jlimit (60, 108, (r.getWidth() - macros - 14 - 4) / 2);
+    const int fieldWidth = juce::jlimit (60, 132, (r.getWidth() - macros - 14 - 4) / 2);
     fields[0].setBounds (place (r.removeFromLeft (fieldWidth)));
     r.removeFromLeft (4);
     fields[1].setBounds (place (r.removeFromLeft (fieldWidth)));

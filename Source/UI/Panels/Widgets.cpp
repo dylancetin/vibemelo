@@ -7,7 +7,8 @@ namespace text
 juce::String number (double value, int decimals)
 {
     if (std::abs (value) < 0.5 * std::pow (10.0, -decimals)) value = 0.0; // no "-0.0"
-    return juce::String (value, decimals);
+    // (juce::String (double, 0) means "as many decimals as it takes", not "none")
+    return decimals > 0 ? juce::String (value, decimals) : juce::String (juce::int64 (std::llround (value)));
 }
 
 juce::String withUnit (double value, int decimals, const juce::String& unit) { return number (value, decimals) + " " + unit; }

@@ -363,4 +363,6 @@ void showExportDialog (AppContext& ctx, juce::Component* anchor)
     }
     showDialog (ctx, std::make_unique<ExportPanel> (ctx), anchor);
 }
+
+bool isExportDialogOpen (AppContext& ctx) { return findDialog (ctx, "export") != nullptr; }
 } // namespace vm::ui

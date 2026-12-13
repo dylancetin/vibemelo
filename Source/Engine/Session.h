@@ -158,6 +158,7 @@ public:
     // ---- selection and active track ----
     TrackId activeTrackId() const noexcept { return current.activeTrack; }
     const Track* activeTrack() const { return document().findTrack (current.activeTrack); }
+    /** Makes another track the one being edited. Notes of other tracks are dropped from the selection. */
     void setActiveTrack (TrackId);
 
     /** Selected notes (ids are unique in the whole document, so a selection may span tracks). */
