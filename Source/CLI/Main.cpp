@@ -79,7 +79,7 @@ Args parseArgs (int argc, char** argv, const juce::StringArray& known)
     Args args;
     for (int i = 2; i < argc; ++i)
     {
-        const juce::String a (juce::CharPointer_UTF8 (argv[i]));
+        const juce::String a { juce::CharPointer_UTF8 (argv[i]) };
         if (a.startsWith ("--"))
         {
             const auto name = a.substring (2);

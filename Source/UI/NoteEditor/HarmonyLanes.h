@@ -55,6 +55,7 @@ private:
         int index = -1;
         Part part = Part::None;
     };
+    using juce::Component::hitTest;
     Hit hitTest (float x) const;
     juce::Rectangle<float> cellBounds (const ChordEvent&) const;
     double beatAt (float x) const;

@@ -241,7 +241,7 @@ void TransferButton::paintButton (juce::Graphics& g, bool highlighted, bool down
 
 // ---- TopBar ----------------------------------------------------------------------------------------
 
-TopBar::TopBar (AppContext& c, ShellActions& a, ShellLayout& l) : ctx (c), actions (a), layout (l), master (c), activity (c)
+TopBar::TopBar (AppContext& c, ShellActions& a, ShellLayout& l) : ctx (c), layout (l), master (c), activity (c)
 {
     toStart.bind (ctx.commands, Command::GoToStart);
     play.bind (ctx.commands, Command::PlayStop);
@@ -387,8 +387,8 @@ void TopBar::resized()
     separators.clear();
     auto r = getLocalBounds().reduced (12, 0);
     r.removeFromBottom (1);
-    const int h = 28;
-    const auto place = [h] (juce::Rectangle<int> slot) { return slot.withSizeKeepingCentre (slot.getWidth(), h); };
+    constexpr int h = 28;
+    const auto place = [] (juce::Rectangle<int> slot) { return slot.withSizeKeepingCentre (slot.getWidth(), h); };
     const auto separator = [this] (juce::Rectangle<int>& area, bool fromRight)
     {
         const auto gap = fromRight ? area.removeFromRight (15) : area.removeFromLeft (15);

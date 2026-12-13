@@ -508,8 +508,8 @@ void ToolBar::resized()
     separators.clear();
     auto r = getLocalBounds().reduced (10, 0);
     r.removeFromBottom (1);
-    const int h = 26;
-    const auto place = [h] (juce::Rectangle<int> slot) { return slot.withSizeKeepingCentre (slot.getWidth(), h); };
+    constexpr int h = 26;
+    const auto place = [] (juce::Rectangle<int> slot) { return slot.withSizeKeepingCentre (slot.getWidth(), h); };
     const auto separator = [this] (juce::Rectangle<int>& area, bool fromRight, int width = 11)
     {
         const auto gap = fromRight ? area.removeFromRight (width) : area.removeFromLeft (width);

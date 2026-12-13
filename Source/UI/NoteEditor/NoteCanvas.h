@@ -106,6 +106,7 @@ private:
     std::pair<int, int> visibleNotes (const Track&, double startSeconds, double endSeconds) const;
 
     // ---- interaction ----
+    using juce::Component::hitTest;
     Hit hitTest (juce::Point<float>) const;
     void updateHover (juce::Point<float>, const juce::ModifierKeys&);
     juce::MouseCursor cursorFor (const Hit&) const;

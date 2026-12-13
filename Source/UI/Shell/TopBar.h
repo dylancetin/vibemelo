@@ -95,7 +95,6 @@ private:
     void updatePosition();
 
     AppContext& ctx;
-    ShellActions& actions;
     ShellLayout& layout;
 
     juce::Rectangle<int> wordmarkArea;

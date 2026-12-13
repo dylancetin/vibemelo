@@ -53,6 +53,7 @@ private:
     double xForBeat (double beat) const;
     juce::Rectangle<float> labelBounds (int index) const;
     juce::Rectangle<float> signatureBounds (int index) const;
+    using juce::Component::hitTest;
     Hit hitTest (juce::Point<float>) const;
     void setHover (Hit);
     double snappedBeat (double beat) const;
