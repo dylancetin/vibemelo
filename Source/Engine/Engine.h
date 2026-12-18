@@ -166,7 +166,9 @@ public:
     bool commitPendingMasterGainDb();
     /** The level playing now (while a drag is in progress, the dragged value). */
     float masterGainDb() const noexcept { return masterDb.load(); }
-    /** The source audio file of a track of the project (an imported file), e.g. to refuse exporting over it. */
+    /** True if the existing file is the source audio of a track of the project (an imported file), e.g. to refuse
+        exporting over it. Compares file identity, so other spellings of the path (symlinked folders, links, case on
+        macOS / Windows) are recognised. */
     bool isProjectSourceFile (const juce::File&) const;
     /** Output peaks since the last call with reset = true. Any thread (one meter should do the resetting). */
     OutputLevels outputLevels (bool reset = true) noexcept;

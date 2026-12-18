@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 
 namespace vm
 {
@@ -890,13 +891,19 @@ void Engine::setMasterGainDb (float db) { masterDb.store (db); }
 
 bool Engine::isProjectSourceFile (const juce::File& file) const
 {
-    if (file == juce::File()) return false;
-    const auto target = file.getLinkedTarget();
+    // Only an existing file can be overwritten. Compare file identity (device + inode on POSIX, volume + file index on
+    // Windows), which sees through symlinked folders, link chains, hard links and other spellings of the same path.
+    if (file == juce::File() || ! file.existsAsFile()) return false;
+    const auto toPath = [] (const juce::File& f)
+    { return std::filesystem::path (reinterpret_cast<const char8_t*> (f.getFullPathName().toRawUTF8())); };
+    const auto target = toPath (file);
     for (const auto& [id, extra] : theSession.state().extras)
     {
         if (extra.sourceFile.isEmpty() || ! juce::File::isAbsolutePath (extra.sourceFile)) continue;
         const juce::File source (extra.sourceFile);
-        if (source == file || source.getLinkedTarget() == target) return true;
+        std::error_code ec;
+        if (std::filesystem::equivalent (target, toPath (source), ec)) return true;
+        if (ec && (source == file || source.getLinkedTarget() == file.getLinkedTarget())) return true; // fallback
     }
     return false;
 }
