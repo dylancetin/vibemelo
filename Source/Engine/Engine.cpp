@@ -125,6 +125,7 @@ struct Engine::Audition
     std::shared_ptr<TrackCache> cache;
     std::int64_t start = 0, end = 0;
     float left = 1.0f, right = 1.0f;
+    double requestedMs = 0.0; // Engine::now() when it was asked for
 };
 
 /** A recorded pass being put together from the recorder's chunks (message thread). */
@@ -1141,6 +1142,7 @@ void Engine::auditionRange (TrackId trackId, double startSeconds, double endSeco
     a->cache = std::move (cache);
     a->left = gain.left;
     a->right = gain.right;
+    a->requestedMs = now();
     if (! isRunning()) renderer.setPriorityTime (startSeconds);
     epoch.retire (audition.exchange (a.release()));
 }
@@ -1272,9 +1274,16 @@ void Engine::process (juce::AudioBuffer<float>& buffer, const HostTransport* hos
         return;
     }
     const double sr = audioRate.load (std::memory_order_relaxed);
-    lastBlockMs.store (1000.0 * double (total) / sr, std::memory_order_relaxed);
+    const double previousBlockMs = lastBlockMs.exchange (1000.0 * double (total) / sr, std::memory_order_relaxed);
     const std::int64_t hostPos = host == nullptr ? 0
                                  : host->hasTimeSamples ? host->timeSamples : (std::int64_t) std::llround (host->timeSeconds * sr);
+
+    // After a bypass, or when the host has not called for a while (Logic stops processing a track with no
+    // region under the playhead, and while its own bypass is on), what played before is over: unless playback
+    // simply goes on where it was, the next block must neither fade out the audio of that old place nor
+    // crossfade from it.
+    if (nowMs - lastProcessMs.load() > std::max (100.0, 4.0 * previousBlockMs) && ! (hostPlaying && hostPos == playPos))
+        dropPlaybackState();
 
     if (nonRealtime && (hostPlaying || playing.load()))
     {
@@ -1298,6 +1307,25 @@ void Engine::process (juce::AudioBuffer<float>& buffer, const HostTransport* hos
         processChunk (out0 + offset, out1 != nullptr ? out1 + offset : nullptr, n, host, hostPos + (hostPlaying ? offset : 0), snap,
                       ownsRecorder, nowMs, nonRealtime);
         offset += n;
+    }
+}
+
+void Engine::dropPlaybackState() noexcept
+{
+    wasActive = false;
+    coverState = 0.0f;
+    lastCoverTarget = 0.0f;
+}
+
+void Engine::processBypassed() noexcept
+{
+    playing.store (false); // the own transport cannot play while the host bypasses the plugin
+    dropPlaybackState();
+    const AudioEpoch::ScopedAudioBlock audioBlock (epoch);
+    if (const Audition* a = audition.load (std::memory_order_seq_cst))
+    {
+        auditionPlaying = a->serial; // over (or never started)
+        auditionPos = a->end;
     }
 }
 
@@ -1443,6 +1471,9 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
 
     const double sr = audioRate.load (std::memory_order_relaxed);
     const bool hostPlaying = host != nullptr && host->playing;
+    const std::int64_t playedTo = playPos; // where the last block played up to (the stop fade continues there)
+    // plugin: the edited audio and the input are crossfaded linearly over 5 ms wherever one replaces the other
+    const float coverStep = float (1.0 / (0.005 * sr));
 
     // ---- where are we ----
     if (host != nullptr)
@@ -1554,6 +1585,16 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
                         for (auto p = a; p < b; ++p) reference[p - playPos] += ch[std::size_t (p - r.offset)] * scale;
                 }
             }
+            // Cover rises over the first 5 ms of a range and falls over its last 5 ms: the crossfade between the
+            // input and the edited audio lies wholly inside the range, where the edited audio exists. (At the end
+            // of transferred material, e.g. a transfer stopped in the middle of a note, the edited audio stops
+            // dead; a crossfade after the end would fade the input in from silence there.)
+            const auto fillCover = [&] (std::int64_t from, std::int64_t to, const std::pair<std::int64_t, std::int64_t>& range, float level)
+            {
+                float* c = cover + done + (from - playPos);
+                for (auto q = from; q < to; ++q)
+                    *c++ = level * std::min ({ 1.0f, float (q - range.first + 1) * coverStep, float (range.second - q) * coverStep });
+            };
             auto it = std::partition_point (snap->coverage.begin(), snap->coverage.end(),
                                             [this] (const std::pair<std::int64_t, std::int64_t>& r) { return r.second <= playPos; });
             for (std::int64_t p = playPos; it != snap->coverage.end() && it->first < segmentEnd; ++it)
@@ -1571,12 +1612,12 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
                         auto& m = matchStateFor (cell, snap->referenceSerial, q);
                         const int at = int (q - playPos);
                         checkHostMatch (m, out0 + done + at, out1 != nullptr ? out1 + done + at : nullptr, reference + at, known + at, int (e - q), q);
-                        std::fill_n (cover + done + at, e - q, m.mismatch ? 0.0f : 1.0f);
+                        fillCover (q, e, *it, m.mismatch ? 0.0f : 1.0f);
                         q = e;
                     }
                 }
                 else
-                    std::fill_n (cover + done + (a - playPos), b - a, 1.0f);
+                    fillCover (a, b, *it, 1.0f);
                 p = b;
             }
             playPos += segment;
@@ -1589,7 +1630,7 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
             t.state->right = t.right;
             t.state->primed = true;
         }
-        if (! wasActive) // start: short fade in
+        if (! wasActive && host == nullptr) // start: short fade in (a plugin crossfades from its input instead, see cover)
             for (int i = 0; i < fade; ++i)
             {
                 const float g = float (i) / float (fade);
@@ -1599,8 +1640,9 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     }
     else if (! active && wasActive && snap != nullptr)
     {
-        // stop: let the audio at the stop position fade out instead of cutting it
-        mixSegment (*snap, playPos, fade, 0, n);
+        // stop: let the audio at the stop position fade out instead of cutting it (where it was playing: the
+        // host may have moved its cursor back to where playback started with this very block)
+        mixSegment (*snap, playedTo, fade, 0, n);
         for (int i = 0; i < fade; ++i)
         {
             const float g = 1.0f - float (i + 1) / float (fade);
@@ -1618,8 +1660,12 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
         {
             if (a->serial != auditionPlaying)
             {
+                // An audition is meant for now. One that the host did not let start soon (it was not calling,
+                // e.g. Logic with the transport stopped, or the plugin was bypassed) would otherwise play into
+                // whatever comes next, such as the start of a bounce; an offline bounce never plays one.
                 auditionPlaying = a->serial;
-                auditionPos = a->start;
+                const bool stale = nonRealtime || nowMs - a->requestedMs > hostTimeoutMs();
+                auditionPos = stale ? a->end : a->start;
             }
             if (auditionPos < a->end)
             {
@@ -1647,8 +1693,8 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
 
     if (host != nullptr)
     {
-        // plugin: crossfade (5 ms) between the input and the edited audio at the borders of the material
-        const float coverStep = float (1.0 / (0.005 * sr));
+        // plugin: crossfade between the input and the edited audio at the borders of the material (cover[] has
+        // the ramps; this follows them and makes any other change of cover, e.g. a host match verdict, a ramp too)
         const bool passThrough = armed && hostPlaying; // while recording a transfer the input is heard
         float c = coverState;
         for (int i = 0; i < n; ++i)

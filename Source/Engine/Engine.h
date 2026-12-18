@@ -288,6 +288,10 @@ public:
         it is about to play (the only case in which it blocks).
     */
     void process (juce::AudioBuffer<float>& buffer, const HostTransport* host, bool nonRealtime = false);
+    /** Audio thread: the host bypasses the plugin for this block (its input passes through untouched, process()
+        is not called). Whatever was playing is over: the next process() starts afresh instead of fading out or
+        continuing audio from before the bypass, and an audition that was asked for is dropped. */
+    void processBypassed() noexcept;
 
     // ---- project (message thread unless noted) -----------------------------------------------------------
 
@@ -466,6 +470,7 @@ private:
     std::uint64_t auditionPlaying = 0;
     std::int64_t auditionPos = 0;
     float lastCoverTarget = 0.0f; // cover of the last sample played (for the fade when the host stops)
+    void dropPlaybackState() noexcept;
 
     /** Host match check: the verdict for one cell of the timeline (audio thread only). */
     struct MatchState

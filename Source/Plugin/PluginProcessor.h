@@ -31,6 +31,8 @@ public:
     void releaseResources() override;
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    /** The input passes through; the engine drops what was playing, so that it starts clean when processing resumes. */
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override; // defined in PluginEditorFactory.cpp
     bool hasEditor() const override { return true; }
