@@ -480,9 +480,10 @@ VM_TEST ("a note moved from a transfer pass into the gap before it fades in at t
     while (std::abs (signalAt (12, start2)) < 0.3f) ++start2; // in the middle of a waveform, near its peak
     playPass (start1, 11);
     CHECK (settle (engine));
+    engine.setTransferArmed (true); // a take disarms when the host stops (R1-02)
     playPass (start2, 12);
     CHECK (settle (engine));
-    engine.setTransferArmed (false);
+    CHECK (! engine.isTransferArmed());
     CHECK (engine.document().tracks.size() == 1);
     if (engine.document().tracks.size() != 1) return;
     const auto id = engine.document().tracks[0].id;
