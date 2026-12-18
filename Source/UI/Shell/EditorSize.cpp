@@ -9,7 +9,9 @@ EditorSize EditorSize::forDisplay (juce::Rectangle<int> userArea)
     s.maxW = juce::jmax (320, userArea.getWidth() - hostFrameWidth);
     s.maxH = juce::jmax (240, userArea.getHeight() - hostFrameHeight);
     s.minW = juce::jmin (minWidth, s.maxW);
-    s.minH = juce::jmin (minHeight, s.maxH);
+    s.minH = juce::jmin (compactMinHeight, s.maxH);
+    s.defaultMaxW = juce::jmin (preferredWidth, juce::roundToInt (float (s.maxW) * defaultWidthShare));
+    s.defaultMaxH = juce::jmin (preferredHeight, juce::roundToInt (float (userArea.getHeight()) * defaultHeightShare));
     return s;
 }
 
@@ -21,7 +23,6 @@ juce::Point<int> EditorSize::clamp (juce::Point<int> size) const
 juce::Point<int> EditorSize::openingSize (bool remembered, juce::Point<int> rememberedSize) const
 {
     if (remembered) return clamp (rememberedSize);
-    const auto share = [] (int room) { return juce::roundToInt (float (room) * defaultShare); };
-    return clamp ({ juce::jmin (preferredWidth, share (maxW)), juce::jmin (preferredHeight, share (maxH)) });
+    return clamp ({ defaultMaxW, defaultMaxH });
 }
 } // namespace vm::ui

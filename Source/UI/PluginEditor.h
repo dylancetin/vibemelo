@@ -39,6 +39,8 @@ private:
     struct Shell;
     std::unique_ptr<Shell> shell;
     std::unique_ptr<juce::Component> grip; // resize corner, in a host
+    /** In a host: sets the resize limits for the display the editor is on now. */
+    void fitLimitsToDisplay();
     bool fileDragActive = false;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VibeMeloEditor)
 };

@@ -35,7 +35,8 @@ void ShellLayout::load (const juce::ValueTree& ui)
     inspectorWidth = juce::jlimit (minInspectorWidth, maxInspectorWidth, int (t.getProperty ("inspectorWidth", inspectorWidth)));
     positionAsTime = t.getProperty ("positionAsTime", positionAsTime);
     editorWidth = juce::jmax (minEditorWidth, int (t.getProperty ("editorWidth", editorWidth)));
-    editorHeight = juce::jmax (minEditorHeight, int (t.getProperty ("editorHeight", editorHeight)));
+    // a host's editor may be shorter than the full layout (EditorSize::compactMinHeight); the standalone clamps it
+    editorHeight = juce::jmax (EditorSize::compactMinHeight, int (t.getProperty ("editorHeight", editorHeight)));
 }
 
 void ShellLayout::save (juce::ValueTree& ui) const

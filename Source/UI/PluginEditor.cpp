@@ -31,8 +31,15 @@ class ResizeGrip final : public juce::ResizableCornerComponent
 public:
     static constexpr int size = 22, inset = 6;
     using juce::ResizableCornerComponent::ResizableCornerComponent;
+    std::function<void()> onDragStart; // before the drag takes the editor's bounds and limits
 
     bool hitTest (int, int) override { return true; }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (onDragStart) onDragStart();
+        juce::ResizableCornerComponent::mouseDown (e);
+    }
 
     void paint (juce::Graphics& g) override
     {
@@ -295,7 +302,7 @@ VibeMeloEditor::VibeMeloEditor (VibeMeloProcessor& p) : AudioProcessorEditor (p)
     {
         setResizable (true, false);
         setResizeLimits (ShellLayout::minEditorWidth, ShellLayout::minEditorHeight, 16000, 10000);
-        setSize (shell->layout.editorWidth, shell->layout.editorHeight);
+        setSize (juce::jmax (ShellLayout::minEditorWidth, shell->layout.editorWidth), juce::jmax (ShellLayout::minEditorHeight, shell->layout.editorHeight));
     }
     else
     {
@@ -303,9 +310,12 @@ VibeMeloEditor::VibeMeloEditor (VibeMeloProcessor& p) : AudioProcessorEditor (p)
         const auto size = limits.openingSize (shell->layout.editorSizeRemembered, { shell->layout.editorWidth, shell->layout.editorHeight });
         setResizable (true, false);
         setResizeLimits (limits.minW, limits.minH, limits.maxW, limits.maxH);
-        grip = std::make_unique<ResizeGrip> (this, getConstrainer());
-        grip->setAlwaysOnTop (true);
-        addAndMakeVisible (*grip);
+        auto corner = std::make_unique<ResizeGrip> (this, getConstrainer());
+        // the window may have been moved to another display since it opened: resize within the one it is on now
+        corner->onDragStart = [this] { fitLimitsToDisplay(); };
+        corner->setAlwaysOnTop (true);
+        addAndMakeVisible (*corner);
+        grip = std::move (corner);
         setSize (size.x, size.y);
     }
 }
@@ -342,6 +352,17 @@ bool VibeMeloEditor::handleShortcut (const juce::KeyPress& key)
     return true;
 }
 
+void VibeMeloEditor::fitLimitsToDisplay()
+{
+    const auto* display = juce::Desktop::getInstance().getDisplays().getDisplayForRect (getScreenBounds());
+    const auto* current = getConstrainer();
+    if (display == nullptr || current == nullptr) return;
+    const auto limits = EditorSize::forDisplay (display->userArea);
+    if (limits.minW != current->getMinimumWidth() || limits.minH != current->getMinimumHeight() || limits.maxW != current->getMaximumWidth()
+        || limits.maxH != current->getMaximumHeight())
+        setResizeLimits (limits.minW, limits.minH, limits.maxW, limits.maxH);
+}
+
 bool VibeMeloEditor::keyPressed (const juce::KeyPress& key) { return handleShortcut (key); }
 
 void VibeMeloEditor::mouseDown (const juce::MouseEvent&) { grabKeyboardFocus(); }
@@ -372,7 +393,9 @@ void VibeMeloEditor::resized()
     if (shell == nullptr) return;
     shell->layoutComponents();
     if (grip != nullptr) grip->setBounds (getLocalBounds().removeFromRight (ResizeGrip::size).removeFromBottom (ResizeGrip::size));
-    if (getWidth() >= ShellLayout::minEditorWidth && getHeight() >= ShellLayout::minEditorHeight
+    // remember any size the limits allow (in a host they can be below the standalone's minimum, see EditorSize)
+    const auto* limits = getConstrainer();
+    if (limits != nullptr && getWidth() >= limits->getMinimumWidth() && getHeight() >= limits->getMinimumHeight()
         && (shell->layout.editorWidth != getWidth() || shell->layout.editorHeight != getHeight()))
     {
         shell->layout.editorWidth = getWidth();
