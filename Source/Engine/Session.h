@@ -48,6 +48,7 @@ struct DocumentChange
     bool trackListChanged = false;       // tracks added, removed, reordered, or a track's audio / analysis replaced
     bool trackPropertiesChanged = false; // name, colour, gain, pan, mute, solo, reference flag, algorithm, offset
     bool contextChanged = false;         // tempo map, scale, tuning or chords
+    bool masterLevelChanged = false;     // ProjectState::masterGainDb
 
     bool affectsTrack (TrackId id) const
     {
@@ -55,7 +56,7 @@ struct DocumentChange
             if (r.track == id) return true;
         return false;
     }
-    bool isEmpty() const { return ranges.empty() && ! trackListChanged && ! trackPropertiesChanged && ! contextChanged; }
+    bool isEmpty() const { return ranges.empty() && ! trackListChanged && ! trackPropertiesChanged && ! contextChanged && ! masterLevelChanged; }
 };
 
 /**

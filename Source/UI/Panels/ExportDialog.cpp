@@ -194,6 +194,9 @@ private:
         }
         else if (engine.projectFile() != juce::File())
             name = engine.projectFile().getFileNameWithoutExtension();
+        // A track is usually named after its source file and the project often sits next to it: a distinct name
+        // keeps "Export" + Return from proposing to replace the original recording.
+        if (mode == ActiveTrack || name != "Mix") name += "-vibemelo";
         chooser = std::make_unique<juce::FileChooser> ("Export Audio", startDirectory().getChildFile (name + "." + extension), "*." + extension);
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
                               [safe, mode, extension] (const juce::FileChooser& fc)
@@ -202,6 +205,12 @@ private:
                                   auto file = fc.getResult();
                                   if (file == juce::File()) return;
                                   if (! file.hasFileExtension (extension)) file = file.withFileExtension (extension);
+                                  if (safe->engine.isProjectSourceFile (file))
+                                  {
+                                      safe->setStatus ("Not exported: " + file.getFileName() + " is source audio of this project. Choose another name.",
+                                                       theme::warn, file.getFullPathName());
+                                      return;
+                                  }
                                   safe->startSingle (file, mode);
                               });
     }

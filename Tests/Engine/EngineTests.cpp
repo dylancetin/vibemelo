@@ -78,6 +78,11 @@ VM_TEST ("import of a WAV file gives a track with notes")
     CHECK (listener.analysis > 0);
     // the 24 bit file comes back as written (within 24 bit rounding)
     CHECK (maxDifference (t.audio->channels[0], audio->channels[0]) < 1.0e-6);
+    // the imported file is known as source audio (the export refuses to write over it)
+    CHECK (engine.isProjectSourceFile (file));
+    CHECK (engine.isProjectSourceFile (juce::File (file.getParentDirectory().getFullPathName() + "/./tone.wav")));
+    CHECK (! engine.isProjectSourceFile (file.getSiblingFile ("tone-vibemelo.wav")));
+    CHECK (! engine.isProjectSourceFile (juce::File()));
 
     // undo removes the track, redo brings it back analysed (no second analysis)
     CHECK (engine.session().undo());
@@ -581,4 +586,41 @@ VM_TEST ("failed imports are counted, so an old error is not mistaken for a new 
     engine.importFile (good);
     CHECK (settle (engine));
     CHECK (engine.importErrorCount() == 2 && engine.lastImportError().isEmpty());
+}
+
+VM_TEST ("the master level is an undo step and is saved with the project")
+{
+    Engine engine (manualOptions());
+    CHECK (engine.masterGainDb() == 0.0f);
+    // the values in between while dragging are not undo steps
+    engine.setMasterGainDb (-3.0f);
+    engine.setMasterGainDb (-7.5f);
+    CHECK (engine.masterGainDb() == -7.5f);
+    CHECK (! engine.session().canUndo() && ! engine.isDirty());
+    // the end of the drag is one step
+    CHECK (engine.commitMasterGainDb (-7.5f));
+    CHECK (engine.session().undoName() == "Change Master Level");
+    CHECK (engine.isDirty());
+    CHECK (! engine.commitMasterGainDb (-7.5f)); // no change, no step
+    CHECK (engine.session().undo());
+    CHECK (engine.masterGainDb() == 0.0f);
+    CHECK (! engine.isDirty());
+    CHECK (engine.session().redo());
+    CHECK (engine.masterGainDb() == -7.5f);
+    // a drag that ends where it started records nothing
+    engine.setMasterGainDb (-20.0f);
+    CHECK (! engine.commitMasterGainDb (-7.5f));
+    CHECK (engine.masterGainDb() == -7.5f);
+
+    juce::MemoryBlock state;
+    engine.saveState (state);
+    Engine other (manualOptions());
+    CHECK (other.loadState (state.getData(), state.getSize()).wasOk());
+    CHECK (other.masterGainDb() == -7.5f);
+    CHECK (! other.session().canUndo());
+    // other edits do not touch it, a new project resets it
+    other.session().perform ("Tempo", [] (Document& d) { d.tempo.tempos = { { 0.0, 100.0 } }; return RenderRanges(); });
+    CHECK (other.masterGainDb() == -7.5f);
+    other.newProject();
+    CHECK (other.masterGainDb() == 0.0f);
 }

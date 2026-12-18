@@ -73,6 +73,9 @@ struct ProjectState
 {
     Document doc;
     std::map<TrackId, TrackExtra> extras;
+    /** Level of the whole mix in dB (the header's master level). Saved in ProjectSettings, kept here so that
+        changing it is an undo step like any other edit. */
+    float masterGainDb = 0.0f;
 
     /** Timeline ranges of a track where material exists (see TrackExtra::material). Empty if the track has no audio. */
     std::vector<TimeRange> materialOnTimeline (const Track&) const;

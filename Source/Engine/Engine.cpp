@@ -161,6 +161,7 @@ Engine::~Engine()
 
 void Engine::documentChanged (const DocumentChange& change)
 {
+    if (change.masterLevelChanged) masterDb.store (theSession.state().masterGainDb);
     renderer.sync (document(), change.ranges);
     if (! isRunning() && ! change.ranges.empty())
     {
@@ -887,6 +888,29 @@ void Engine::setCycleRange (double start, double end)
 
 void Engine::setMasterGainDb (float db) { masterDb.store (db); }
 
+bool Engine::isProjectSourceFile (const juce::File& file) const
+{
+    if (file == juce::File()) return false;
+    const auto target = file.getLinkedTarget();
+    for (const auto& [id, extra] : theSession.state().extras)
+    {
+        if (extra.sourceFile.isEmpty() || ! juce::File::isAbsolutePath (extra.sourceFile)) continue;
+        const juce::File source (extra.sourceFile);
+        if (source == file || source.getLinkedTarget() == target) return true;
+    }
+    return false;
+}
+
+bool Engine::commitMasterGainDb (float db)
+{
+    masterDb.store (db);
+    return theSession.performOnState ("Change Master Level", [db] (ProjectState& s)
+    {
+        s.masterGainDb = db;
+        return RenderRanges();
+    });
+}
+
 OutputLevels Engine::outputLevels (bool reset) noexcept
 {
     OutputLevels levels;
@@ -1264,6 +1288,7 @@ void Engine::applyProject (ProjectData project)
     stop();
     stopAudition();
     masterDb.store (project.settings.masterGainDb);
+    project.state.masterGainDb = project.settings.masterGainDb;
     cycleOn.store (project.settings.cycleEnabled);
     cycleStart.store (project.settings.cycleStart);
     cycleEnd.store (project.settings.cycleEnd);

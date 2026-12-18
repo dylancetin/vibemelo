@@ -34,6 +34,8 @@ public:
 private:
     AppContext& ctx;
     juce::Slider slider;
+    bool dragging = false, commitPending = false;
+    juce::uint32 lastChangeMs = 0;
     juce::Rectangle<int> iconArea, meterArea;
     float shown[2] { 0.0f, 0.0f };
     float held[2] { 0.0f, 0.0f };

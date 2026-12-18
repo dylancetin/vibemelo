@@ -154,8 +154,16 @@ public:
     // Track gain, pan, mute and solo are fields of vm::Track: change them with Session::perform or a gesture
     // (e.g. a fader drag). They take effect without re-rendering.
 
+    /** Changes the master level at once WITHOUT an undo step (it is still saved with the project): for the values
+        in between while a fader is dragged. A UI finishes the drag with commitMasterGainDb(). Message thread. */
     void setMasterGainDb (float db);
+    /** Sets the master level as one undo step "Change Master Level" (none if the document already has this
+        level). Returns true if a step was recorded. Message thread. */
+    bool commitMasterGainDb (float db);
+    /** The level playing now (while a drag is in progress, the dragged value). */
     float masterGainDb() const noexcept { return masterDb.load(); }
+    /** The source audio file of a track of the project (an imported file), e.g. to refuse exporting over it. */
+    bool isProjectSourceFile (const juce::File&) const;
     /** Output peaks since the last call with reset = true. Any thread (one meter should do the resetting). */
     OutputLevels outputLevels (bool reset = true) noexcept;
 

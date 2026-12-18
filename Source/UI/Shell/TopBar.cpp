@@ -63,9 +63,29 @@ MasterSection::MasterSection (AppContext& c) : ctx (c)
     slider.setTextValueSuffix (" dB");
     slider.setWantsKeyboardFocus (false);
     slider.setMouseClickGrabsKeyboardFocus (false);
+    // A click must not change the level (it used to jump to where it landed, e.g. -60 dB): only a drag moves
+    // it, relative to where it was.
+    slider.setSliderSnapsToMousePosition (false);
     slider.setValue (ctx.engine.masterGainDb(), juce::dontSendNotification);
-    slider.onValueChange = [this] { ctx.engine.setMasterGainDb (float (slider.getValue())); };
-    slider.setTooltip ("Master level. Double-click to reset to 0 dB.");
+    // While dragging the level follows at once; the whole drag (or a double-click reset) becomes one undo step
+    // when it ends. Mouse-wheel changes are collected in tick() and committed once the wheel rests.
+    slider.onDragStart = [this] { dragging = true; };
+    slider.onDragEnd = [this]
+    {
+        dragging = false;
+        commitPending = false;
+        ctx.engine.commitMasterGainDb (float (slider.getValue()));
+    };
+    slider.onValueChange = [this]
+    {
+        ctx.engine.setMasterGainDb (float (slider.getValue()));
+        if (! dragging)
+        {
+            commitPending = true;
+            lastChangeMs = juce::Time::getMillisecondCounter();
+        }
+    };
+    slider.setTooltip ("Master level. Drag to change, double-click to reset to 0 dB.");
     addAndMakeVisible (slider);
     setTooltip ("Output level");
 }
@@ -81,7 +101,12 @@ void MasterSection::resized()
 
 void MasterSection::tick()
 {
-    if (! slider.isMouseButtonDown() && std::abs (slider.getValue() - double (ctx.engine.masterGainDb())) > 0.05)
+    if (commitPending && ! dragging && juce::Time::getMillisecondCounter() - lastChangeMs > 400)
+    {
+        commitPending = false;
+        ctx.engine.commitMasterGainDb (float (slider.getValue()));
+    }
+    if (! dragging && ! commitPending && ! slider.isMouseButtonDown() && std::abs (slider.getValue() - double (ctx.engine.masterGainDb())) > 0.05)
         slider.setValue (ctx.engine.masterGainDb(), juce::dontSendNotification);
 
     const auto levels = ctx.engine.outputLevels (true);
