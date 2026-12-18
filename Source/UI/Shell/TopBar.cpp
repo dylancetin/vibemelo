@@ -349,6 +349,11 @@ void TopBar::refresh()
 {
     for (auto* b : { &toStart, &play, &cycle, &undo, &redo, &trackListToggle, &inspectorToggle, &importButton, &exportButton }) b->refresh();
     play.setIcon (ctx.engine.isPlaying() ? Icon::Stop : Icon::Play);
+    // Play / Stop is disabled while a host does not run the plugin (Space then starts the host): say why
+    const bool waitsForHost = ctx.engine.isHosted() && ! ctx.engine.canPlayLocally() && ! ctx.session.document().tracks.empty();
+    play.setTooltip (waitsForHost ? juce::String (ctx.engine.isHostPlaying() ? "The host is playing: stop it there"
+                                                                           : "The host is not running VibeMelo while it is stopped: start playback in the host to hear the edits")
+                                  : commandTooltip (Command::PlayStop));
 
     const auto withKeys = [] (const juce::String& text, Command c)
     {

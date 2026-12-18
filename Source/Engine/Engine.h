@@ -151,6 +151,10 @@ public:
     bool isRunning() const noexcept { return isPlaying() || isHostPlaying(); }
     /** Plugin: true if the host has called process() recently (or is inside it). Any thread. */
     bool isHostProcessing() const noexcept;
+    /** True if a Play / Stop of the own transport would do something now: it runs (stop), or play() would start
+        it, i.e. no host is playing and, in a plugin, the host is processing. The UI enables Play / Stop with it,
+        so that otherwise the transport keys go to the host. Changes are announced with transportChanged(). Any thread. */
+    bool canPlayLocally() const noexcept { return isPlaying() || (! isHostPlaying() && (! isHosted() || isHostProcessing())); }
     /** Counts the times the own transport could not run because the host is not processing (see play()). Any thread. */
     std::uint32_t localPlayRefusals() const noexcept { return playRefusals.load(); }
     /** Moves the playhead (seconds). While a host plays, the host's position wins. */
@@ -337,7 +341,8 @@ private:
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
 
     // last values sent to listeners
-    bool sentPlaying = false, sentHostPlaying = false, sentRecording = false, sentArmed = false, sentHosted = false, sentCycle = false;
+    bool sentPlaying = false, sentHostPlaying = false, sentRecording = false, sentArmed = false, sentHosted = false, sentCycle = false,
+         sentHostProcessing = false;
     int sentPending = 0;
     std::uint64_t sentRenderCounter = 0;
     float sentJobProgress = -1.0f, sentExportProgress = -1.0f;

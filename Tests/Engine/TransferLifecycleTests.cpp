@@ -379,6 +379,49 @@ VM_TEST ("local play in a plugin needs a host that processes, and says so otherw
     CHECK (! engine.isPlaying() && engine.localPlayRefusals() == 3);
 }
 
+VM_TEST ("Play / Stop can run only while the host processes and is not playing, and the UI hears of changes")
+{
+    // the UI enables Play / Stop with canPlayLocally(); when it can't run, Space goes to the host's transport
+    struct Counter : SessionListener
+    {
+        int changes = 0;
+        void transportChanged() override { ++changes; }
+    } counter;
+
+    Engine engine (hostedOptions());
+    engine.session().addListener (&counter);
+    SimHost host (engine);
+    engine.addTrack (makeAudio (2.0, rate, 1, 2), "one");
+    CHECK (settle (engine));
+    CHECK (! engine.isHostProcessing() && ! engine.canPlayLocally());
+
+    // the host starts processing while stopped: the own transport can run, and the UI is told
+    int before = counter.changes;
+    host.stopped (2);
+    engine.update();
+    CHECK (engine.canPlayLocally() && counter.changes > before);
+
+    // running: it can always be stopped, also once the host goes quiet (the watchdog then stops it)
+    engine.play();
+    CHECK (engine.isPlaying() && engine.canPlayLocally());
+    before = counter.changes;
+    host.silence (700.0);
+    CHECK (! engine.isPlaying() && ! engine.canPlayLocally() && counter.changes > before);
+
+    // the host plays: its transport is the one to stop, so the keys are the host's
+    host.play (0.2, 1);
+    engine.update();
+    CHECK (engine.isHostPlaying() && ! engine.canPlayLocally());
+    host.stopped (2);
+    engine.update();
+    CHECK (engine.canPlayLocally());
+    engine.session().removeListener (&counter);
+
+    // no host: always
+    Engine standalone (manualOptions());
+    CHECK (standalone.canPlayLocally());
+}
+
 VM_TEST ("transfer: the saved state has the edits made during a take, and a load drops passes of the old project (R1-17)")
 {
     // With a message manager, saveState off the message thread uses the published copy, as in a real host.

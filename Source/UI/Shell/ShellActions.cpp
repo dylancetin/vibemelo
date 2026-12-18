@@ -721,7 +721,10 @@ void ShellActions::registerCommands()
     cmd.set (C::EditTempo, [this] { showTempoDialog (ctx, nullptr); });
 
     // ---- transport
-    cmd.set (C::PlayStop, [&engine] { engine.togglePlay(); }, [this] { return hasTracks() || ctx.engine.isPlaying(); },
+    // enabled only while it would do something: in a plugin whose host is not processing (or is playing), Space
+    // and the other transport keys then go to the host (see editorOwnsKey)
+    cmd.set (C::PlayStop, [&engine] { engine.togglePlay(); },
+             [this] { return ctx.engine.isPlaying() || (hasTracks() && ctx.engine.canPlayLocally()); },
              [&engine] { return engine.isPlaying(); });
     cmd.set (C::Stop, [&engine] { engine.stop(); }, [&engine] { return engine.isPlaying(); });
     cmd.set (C::GoToStart, [&engine] { engine.locate (0.0); });

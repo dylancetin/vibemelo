@@ -935,8 +935,9 @@ void Engine::takeRecorderBlocking() noexcept
 void Engine::notifyTransport()
 {
     const bool p = playing.load(), hp = hostPlayingNow.load(), rec = recordingNow.load(), armed = transferArmed.load(),
-               h = hosted.load(), cyc = cycleOn.load();
-    if (p == sentPlaying && hp == sentHostPlaying && rec == sentRecording && armed == sentArmed && h == sentHosted && cyc == sentCycle)
+               h = hosted.load(), cyc = cycleOn.load(), hproc = h && isHostProcessing();
+    if (p == sentPlaying && hp == sentHostPlaying && rec == sentRecording && armed == sentArmed && h == sentHosted && cyc == sentCycle
+        && hproc == sentHostProcessing)
         return;
     sentPlaying = p;
     sentHostPlaying = hp;
@@ -944,6 +945,7 @@ void Engine::notifyTransport()
     sentArmed = armed;
     sentHosted = h;
     sentCycle = cyc;
+    sentHostProcessing = hproc;
     theSession.notify ([] (SessionListener& l) { l.transportChanged(); });
 }
 
