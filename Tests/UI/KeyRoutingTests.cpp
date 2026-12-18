@@ -48,7 +48,8 @@ VM_TEST ("navigation keys stay in the editor with any modifiers")
     for (const int code : { KeyPress::leftKey, KeyPress::rightKey, KeyPress::upKey, KeyPress::downKey, KeyPress::pageUpKey, KeyPress::pageDownKey,
                             KeyPress::homeKey, KeyPress::endKey })
     {
-        CHECK (editorOwnsKey (key (code), none));
+        // plain Home / End are transport keys (Go to Start / End): see the transport tests
+        if (code != KeyPress::homeKey && code != KeyPress::endKey) CHECK (editorOwnsKey (key (code), none));
         CHECK (editorOwnsKey (key (code, alt), none)); // Alt+arrow nudges regions in some hosts
         CHECK (editorOwnsKey (key (code, cmd | shift), none));
     }
@@ -62,8 +63,32 @@ VM_TEST ("keys of the editor's commands stay in it even when the command is disa
     CHECK (editorOwnsKey (key ('y', cmd), commands)); // the alternative Redo key
     CHECK (editorOwnsKey (key ('a', cmd), commands));
     CHECK (editorOwnsKey (key ('A', cmd), commands)); // the key code may come upper case
-    CHECK (editorOwnsKey (key (KeyPress::spaceKey), commands));
     CHECK (editorOwnsKey (key ('5'), commands));
+}
+
+VM_TEST ("transport keys go to the host while Play / Stop can't run")
+{
+    // no tracks (and, in a host, not processing): Play / Stop is disabled, so Space must start the host's transport
+    const auto commands = disabledEditCommands();
+    CHECK (! canRunLocalTransport (commands));
+    for (const int code : { KeyPress::spaceKey, KeyPress::returnKey, KeyPress::homeKey, KeyPress::endKey })
+        CHECK (! editorOwnsKey (key (code), commands));
+    CHECK (! editorOwnsKey (key (KeyPress::spaceKey), Commands {}));
+    // other keys of disabled commands stay in the editor
+    CHECK (editorOwnsKey (key (KeyPress::deleteKey), commands));
+    CHECK (editorOwnsKey (key ('z', cmd), commands));
+}
+
+VM_TEST ("transport keys stay in the editor while Play / Stop can run")
+{
+    auto commands = disabledEditCommands();
+    commands.set (Command::PlayStop, [] {}); // a track to play
+    commands.set (Command::GoToStart, [] {});
+    commands.set (Command::GoToEnd, [] {}, [] { return false; }); // disabled itself: still ours while the transport is
+    CHECK (canRunLocalTransport (commands));
+    for (const int code : { KeyPress::spaceKey, KeyPress::returnKey, KeyPress::homeKey, KeyPress::endKey })
+        CHECK (editorOwnsKey (key (code), commands));
+    CHECK (isTransportCommand (Command::PlayStop) && isTransportCommand (Command::GoToStart) && ! isTransportCommand (Command::Delete));
 }
 
 VM_TEST ("other keys go on to the host")

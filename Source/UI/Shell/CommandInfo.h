@@ -48,9 +48,20 @@ inline juce::KeyPress displayedKey (Command c) { return displayedKey (c, hostKey
     True if a key press belongs to the editor and must never be passed on to the host, whether or not it does
     something right now: every key of a command the editor has, and the editing and navigation keys (Delete,
     Backspace, arrows, Page Up / Down, Home / End) with any modifiers. In a host an unused key goes on to the host,
-    so a Delete with no note selected would delete the host's selected region.
+    so a Delete with no note selected would delete the host's selected region. The exception are the keys of the
+    transport commands: they are the editor's only while canRunLocalTransport, else the host's transport gets them.
 */
 bool editorOwnsKey (const juce::KeyPress&, const Commands&);
+
+/** Play / Stop, Stop, Go to Start / End: the commands whose keys (Space, Return, Home, End) the host also uses for
+    its own transport. */
+bool isTransportCommand (Command);
+/**
+    True if VibeMelo's own Play / Stop can run now; the single test of whether the editor keeps the transport keys.
+    While it can't (no tracks; in a host, also while the host isn't processing, once local playback needs that),
+    Play / Stop is disabled and Space, Return, Home and End go on to the host, which starts or moves its transport.
+*/
+bool canRunLocalTransport (const Commands&);
 
 /** The command that selects a tool, and the tool a command selects. */
 Command commandForTool (Tool);

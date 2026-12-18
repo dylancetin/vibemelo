@@ -334,10 +334,12 @@ bool VibeMeloEditor::handleShortcut (const juce::KeyPress& key)
         return true;
     }
    #endif
-    if (const auto command = commandForKey (key)) shell->ctx.commands.perform (*command);
     // Our keys are used up even when their command can't run now (Delete with nothing selected): passed on, the
-    // host would act on them, e.g. Logic deletes its selected region.
-    return editorOwnsKey (key, shell->ctx.commands);
+    // host would act on them, e.g. Logic deletes its selected region. Transport keys are ours only while our
+    // Play / Stop can run (canRunLocalTransport); otherwise Space etc. go to the host and start its transport.
+    if (! editorOwnsKey (key, shell->ctx.commands)) return false;
+    if (const auto command = commandForKey (key)) shell->ctx.commands.perform (*command);
+    return true;
 }
 
 bool VibeMeloEditor::keyPressed (const juce::KeyPress& key) { return handleShortcut (key); }

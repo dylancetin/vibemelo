@@ -260,10 +260,20 @@ KeyPress displayedKey (Command c, HostKeys host)
     return {};
 }
 
+bool isTransportCommand (Command c)
+{
+    return c == Command::PlayStop || c == Command::Stop || c == Command::GoToStart || c == Command::GoToEnd;
+}
+
+bool canRunLocalTransport (const Commands& commands) { return commands.isEnabled (Command::PlayStop); }
+
 bool editorOwnsKey (const KeyPress& key, const Commands& commands)
 {
     if (const auto command = commandForKey (key))
+    {
+        if (isTransportCommand (*command)) return canRunLocalTransport (commands);
         if (commands.has (*command)) return true;
+    }
     const int code = key.getKeyCode();
     for (const int owned : { KeyPress::deleteKey, KeyPress::backspaceKey, KeyPress::leftKey, KeyPress::rightKey, KeyPress::upKey, KeyPress::downKey,
                              KeyPress::pageUpKey, KeyPress::pageDownKey, KeyPress::homeKey, KeyPress::endKey })
