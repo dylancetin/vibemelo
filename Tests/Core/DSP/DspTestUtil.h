@@ -155,6 +155,7 @@ struct Fixture
     std::shared_ptr<const vm::PreparedSource> prepared;
     std::vector<vm::Note> notes;
     std::vector<vm::SourceRange> removed;
+    std::vector<vm::SourceRange> material;
 
     void prepare() { prepared = vm::prepareSource (audio, pitch); }
     const std::vector<float>& src (std::size_t ch = 0) const { return audio->channels[ch]; }
@@ -165,6 +166,7 @@ struct Fixture
         r.source = prepared.get();
         r.notes = &notes;
         r.removedSource = &removed;
+        r.material = &material;
         r.trackOffset = offset;
         r.startTime = t0;
         r.endTime = t1;

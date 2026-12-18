@@ -166,7 +166,7 @@ Engine::~Engine()
 
 void Engine::documentChanged (const DocumentChange& change)
 {
-    renderer.sync (document(), change.ranges);
+    renderer.sync (document(), change.ranges, &theSession.state().extras);
     if (! isRunning() && ! change.ranges.empty())
     {
         // render first what the user is working on
@@ -1475,13 +1475,13 @@ bool Engine::startExport (const ExportOptions& options)
     exportCancel.store (false);
     exportDone.store (false);
     exportProgressValue.store (0.0f);
-    exportThread = std::thread ([this, doc = document(), options]
+    exportThread = std::thread ([this, doc = document(), extras = theSession.state().extras, options]
     {
         exportThreadResult = exportAudio (doc, options, [this] (float p)
         {
             exportProgressValue.store (p);
             return ! exportCancel.load();
-        }, &sourceCache);
+        }, &sourceCache, &extras);
         exportDone.store (true);
     });
     // Tell the listeners now: a short export may be over before update() next looks, and they would otherwise

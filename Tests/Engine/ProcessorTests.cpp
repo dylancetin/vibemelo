@@ -455,6 +455,93 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
     p.releaseResources();
 }
 
+VM_TEST ("a note moved from a transfer pass into the gap before it fades in at the material edge")
+{
+    VibeMeloProcessor p;
+    auto& engine = p.engine();
+    p.prepareToPlay (rate, blockSize);
+    Host host (p);
+    const int passBlocks = 86;
+    const std::int64_t passLength = passBlocks * blockSize;
+    const auto playPass = [&] (std::int64_t start, int tag)
+    {
+        for (int k = 0; k < passBlocks; ++k)
+        {
+            host.block (true, start + k * blockSize, tag);
+            if (k % 8 == 0) engine.update();
+        }
+        host.stop (start + passLength);
+    };
+
+    // two passes, at 1.0 s and at 3.0 s: the audio between them is a zero-filled gap, not material
+    engine.setTransferArmed (true);
+    const std::int64_t start1 = 44100;
+    std::int64_t start2 = 3 * 44100;
+    while (std::abs (signalAt (12, start2)) < 0.3f) ++start2; // in the middle of a waveform, near its peak
+    playPass (start1, 11);
+    CHECK (settle (engine));
+    playPass (start2, 12);
+    CHECK (settle (engine));
+    engine.setTransferArmed (false);
+    CHECK (engine.document().tracks.size() == 1);
+    if (engine.document().tracks.size() != 1) return;
+    const auto id = engine.document().tracks[0].id;
+    const auto* extra = engine.session().trackExtra (id);
+    CHECK (extra != nullptr && extra->material.size() == 2);
+    if (extra == nullptr || extra->material.size() != 2) return;
+    const auto second = extra->material[1];
+    const auto& audio = *engine.document().findTrack (id)->audio;
+    const auto frames = int (audio.numFrames());
+
+    // unedited: what is played is what was recorded, bit for bit
+    const auto trackStart = (std::int64_t) std::llround (engine.document().findTrack (id)->offset * rate);
+    CHECK (cached (engine, id, trackStart, frames, 0) == audio.channels[0]);
+
+    // the second pass starts in the middle of a waveform; its first 0.4 s become a note moved 0.6 s earlier
+    Note moved;
+    engine.session().perform ("Move", [&] (Document& d)
+    {
+        auto& t = *d.findTrack (id);
+        moved.id = d.newId();
+        moved.kind = NoteKind::Pitched;
+        moved.detectedPitch = 60.0f;
+        moved.srcStart = second.start;
+        moved.srcEnd = second.start + 0.4;
+        moved.start = t.offset + second.start - 0.6;
+        moved.end = moved.start + 0.4;
+        t.notes = { moved };
+        return RenderRanges().addTrack (id);
+    });
+    CHECK (settle (engine));
+    const auto d0 = (std::int64_t) std::llround (moved.start * rate);
+    const auto edge = cached (engine, id, d0 - 1000, 3000, 0);
+    const auto unaware = renderDirect (*engine.document().findTrack (id), rate, d0 - 1000, 3000)[0]; // without material
+    std::printf ("    first sample of the moved note %.4f (without material %.4f), source there %.4f\n", edge[1000],
+                 unaware[1000], audio.channels[0][std::size_t (std::llround (second.start * rate))]);
+    CHECK (std::abs (unaware[1000]) > 0.05); // without the material it would start at half its level
+    CHECK (std::abs (edge[1000]) < 0.005);
+    double jump = 0.0;
+    for (std::size_t i = 1; i < edge.size(); ++i) jump = std::max (jump, double (std::abs (edge[i] - edge[i - 1])));
+    CHECK (jump < 0.1);
+    CHECK (energy (std::vector<float> (edge.begin(), edge.begin() + 1000)) == 0.0); // silence before it
+
+    // export renders the same
+    std::vector<std::vector<float>> exported;
+    CHECK (renderOffline (engine.document(), id, rate, double (d0 - 1000) / rate, double (d0 + 2000) / rate, exported, {}, nullptr,
+                          &engine.session().state().extras).wasOk());
+    CHECK (! exported.empty() && maxDifference (exported[0], edge) == 0.0);
+
+    // the material alone decides a re-render: without it the note starts at the source's level again
+    engine.session().performOnState ("Material", [&] (ProjectState& st)
+    {
+        st.extras[id].material.clear();
+        return RenderRanges();
+    });
+    CHECK (settle (engine));
+    CHECK (maxDifference (cached (engine, id, d0 - 1000, 3000, 0), unaware) == 0.0);
+    p.releaseResources();
+}
+
 VM_TEST ("plugin state round trip gives the same document and the same audio")
 {
     juce::MemoryBlock state;
