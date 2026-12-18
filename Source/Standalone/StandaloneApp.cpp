@@ -15,6 +15,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_extra/juce_gui_extra.h>
+#include <iostream>
 
 #include <juce_audio_plugin_client/Standalone/juce_StandaloneFilterWindow.h>
 
@@ -112,10 +113,14 @@ public:
                 const auto scale = argument.fromFirstOccurrenceOf ("=", false, false).getFloatValue();
                 if (scale >= 0.5f && scale <= 4.0f) juce::Desktop::getInstance().setGlobalScaleFactor (scale);
             }
-            else if (argument == "--host-ui" || argument == "--host-ui=logic")
+            else if (argument == "--host-ui" || argument.startsWith ("--host-ui="))
             {
+                // --host-ui previews the editor as in a host; --host-ui=logic also as in Logic (its keys)
+                const auto host = argument.fromFirstOccurrenceOf ("=", false, false);
                 vm::ui::standaloneBridge().previewHostUi = true;
-                vm::ui::standaloneBridge().previewLogicKeys = argument.endsWith ("=logic");
+                vm::ui::standaloneBridge().previewLogicKeys = host.equalsIgnoreCase ("logic");
+                if (host.isNotEmpty() && ! host.equalsIgnoreCase ("logic"))
+                    std::cerr << "--host-ui: unknown host \"" << host << "\", known: logic\n";
             }
         }
 
