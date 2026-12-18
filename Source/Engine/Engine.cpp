@@ -1156,6 +1156,7 @@ void Engine::setHostMatchCheck (bool on)
         mismatchAcknowledged.clear();
         ++referenceSerial; // verdicts from before were made without the check: start afresh
         rebuildSnapshot();
+        mismatchPolled = mismatchSerial.load(); // a mismatch found before (not polled yet) is not reported now
     }
 }
 
@@ -1168,10 +1169,13 @@ std::optional<double> Engine::pendingHostMismatch()
         const auto near = [&] (double x) { return std::abs (x - m.atSeconds) < mismatchNear; };
         if (matchCheckOn.load() && std::none_of (mismatchAcknowledged.begin(), mismatchAcknowledged.end(), near))
         {
-            if (std::none_of (mismatchPending.begin(), mismatchPending.end(), near) && mismatchPending.size() < 64)
-                mismatchPending.push_back (m.atSeconds);
-            else if (! mismatchPending.empty())
-                mismatchPending.back() = m.atSeconds; // the latest is shown
+            // the latest is shown (last): a place found again moves to the end, when full the oldest goes
+            const auto same = std::find_if (mismatchPending.begin(), mismatchPending.end(), near);
+            if (same != mismatchPending.end())
+                mismatchPending.erase (same);
+            else if (mismatchPending.size() >= 64)
+                mismatchPending.erase (mismatchPending.begin());
+            mismatchPending.push_back (m.atSeconds);
         }
     }
     if (! matchCheckOn.load()) mismatchPending.clear();
@@ -1394,8 +1398,9 @@ void Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             else if (std::min (ex, ey) > matchLoud)
             {
                 // Only where both are loud: quiet room tone next to a little noise or reverb on one side says nothing.
-                // A polarity flip (a plugin before VibeMelo, a flipped region) is the same audio.
-                const double rho = std::abs (s.sxy) / std::sqrt (s.sxx * s.syy);
+                // Signed: a moved sustained vowel correlates with the original by about cos(phase), so |rho| would
+                // call stretches of a moved region the same audio. A polarity flip therefore counts as other audio.
+                const double rho = s.sxy / std::sqrt (s.sxx * s.syy);
                 evidence = rho > matchRho ? 1 : (rho < mismatchRho ? -1 : 0);
             }
         }
@@ -1760,6 +1765,9 @@ void Engine::applyProject (ProjectData project)
     theSession.uiState() = project.settings.uiState.isValid() ? project.settings.uiState : juce::ValueTree ("UI");
     locate (project.settings.position);
     theSession.reset (std::move (project.state), project.settings.activeTrack, std::move (project.settings.selection));
+    // a mismatch found for the old project (not polled yet, or judged against its snapshot until now) is not the
+    // new project's
+    mismatchPolled = mismatchSerial.load();
 }
 
 juce::Result Engine::saveProject (const juce::File& file)

@@ -241,8 +241,10 @@ public:
         that was transferred there (the host plays the same region at the same place). While the host plays,
         the audio thread compares the two: both low-passed at 1.5 kHz (so a sample or two of misalignment, a
         high-pass or a little noise do not matter), correlation over windows of 20 ms where both are louder
-        than -60 dBFS (so host gain, region gain, fades and polarity do not matter; quiet stretches count for
-        nothing). Where they clearly differ (the region was moved, replaced or muted in the host, ...) the input
+        than -60 dBFS (so host gain, region gain and fades do not matter; quiet stretches count for nothing). The
+        correlation is signed: a polarity flip before the plugin (a flipped region, a phase-invert plugin) is
+        judged as other audio and passes through (|correlation| would call stretches of a moved sustained vowel
+        the same audio). Where they clearly differ (the region was moved, replaced or muted in the host, ...) the input
         passes through instead, so the host's audio is heard unedited rather than old audio or silence. The
         verdict is kept per half second of the timeline: a playback that starts there starts with it (while
         playing on, the latest evidence counts). Each place where that starts is reported here; the edits come

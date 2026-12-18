@@ -184,10 +184,6 @@ std::vector<std::pair<const char*, std::vector<float>>> harmlessChanges (const s
         v = float (double (v) - low);
     }
     out.emplace_back ("high-passed at 150 Hz", std::move (highPassed));
-
-    auto flipped = x; // polarity flip (a region or plugin setting)
-    for (auto& v : flipped) v = -v;
-    out.emplace_back ("polarity flipped", std::move (flipped));
     return out;
 }
 
@@ -355,7 +351,28 @@ void checkHarmless (Take& take)
     }
 }
 
-VM_TEST ("region sync: a sample of delay, a little noise, a low cut or a polarity flip are the same audio, a move is not")
+/** The take played with its polarity flipped is other audio: reported, and passed through after the detection
+    (a moved sustained vowel correlates with the original by about cos(phase), so |correlation| would call
+    stretches of a moved region the same audio). */
+void checkPolarityFlipPassesThrough (Take& take)
+{
+    take.engine.prepare (rate, blockSize); // (forget the verdicts)
+    const auto before = take.engine.hostMismatch().serial;
+    const auto flipped = take.shifted (0.0, -1.0f);
+    const auto out = take.host.play (0, take.length(), flipped);
+    CHECK (take.engine.hostMismatch().serial > before);
+    std::size_t through = 0, loud = 0; // (all but the first windows of the detection)
+    for (auto p = at (0.1); p < (std::int64_t) take.melody->numFrames(); ++p)
+        if (std::abs (flipped (p)) > 0.01f)
+        {
+            ++loud;
+            if (out[0][std::size_t (p)] == flipped (p)) ++through;
+        }
+    std::printf ("    polarity flipped: %.1f %% passes through\n", loud > 0 ? 100.0 * double (through) / double (loud) : 0.0);
+    CHECK (loud > 0 && double (through) >= 0.98 * double (loud));
+}
+
+VM_TEST ("region sync: a sample of delay, a little noise or a low cut are the same audio, a move or a polarity flip is not")
 {
     Take take (breathyMelody());
     CHECK (take.record());
@@ -368,6 +385,7 @@ VM_TEST ("region sync: a sample of delay, a little noise, a low cut or a polarit
     const auto out = take.host.play (0, at (1.8), nudged);
     CHECK (take.engine.hostMismatch().serial == before + 1);
     CHECK (worstOver (out[0], 0, at (0.1), at (1.79), nudged) == 0.0);
+    checkPolarityFlipPassesThrough (take);
 }
 
 VM_TEST ("region sync: the real vocal replayed with small changes is the same audio, moved it is not (needs the test vocal)")
@@ -407,6 +425,28 @@ VM_TEST ("region sync: the real vocal replayed with small changes is the same au
         }
     std::printf ("    moved by 0.21 s: %.1f %% of the singing passes through\n", loud > 0 ? 100.0 * double (through) / double (loud) : 0.0);
     CHECK (loud > 0 && double (through) > 0.8 * double (loud));
+    checkPolarityFlipPassesThrough (take);
+
+    // The phrase at 3.9-5.9 s moved 0.4 s later into the breath gap after it (5.95-6.55 s): digital silence where
+    // it was, the rest of the take in place. The moved phrase passes through, it does not play the old place's edits.
+    const auto a = at (3.9), b = at (5.9), by = at (0.4);
+    const auto phraseMoved = [&] (std::int64_t p)
+    {
+        if (p >= a && p < a + by) return 0.0f;
+        if (p >= a + by && p < b + by) return take.original (p - by);
+        return take.original (p);
+    };
+    take.engine.prepare (rate, blockSize); // (forget the verdicts)
+    const auto moved = take.host.play (0, take.length(), phraseMoved);
+    through = loud = 0;
+    for (auto p = a + by; p < b + by; ++p)
+        if (std::abs (phraseMoved (p)) > 0.01f)
+        {
+            ++loud;
+            if (moved[0][std::size_t (p)] == phraseMoved (p)) ++through;
+        }
+    std::printf ("    a phrase moved into a gap: %.1f %% of it passes through\n", loud > 0 ? 100.0 * double (through) / double (loud) : 0.0);
+    CHECK (loud > 0 && double (through) >= 0.9 * double (loud));
 }
 
 VM_TEST ("region sync: a playback that starts in the unmoved part of a partly moved range plays the edits at once")
@@ -465,4 +505,54 @@ VM_TEST ("region sync: a place is reported until the user acknowledges it, also 
     take.host.play (0, at (1.0), away);
     pending = take.engine.pendingHostMismatch();
     CHECK (pending.has_value() && *pending < 0.1);
+}
+
+VM_TEST ("region sync: a place found again while another is pending is not lost, and both are acknowledged")
+{
+    Take take;
+    CHECK (take.record());
+    if (take.id == 0) return;
+    const auto away = take.shifted (2.0);
+
+    take.host.play (0, at (1.0), away); // place A (the start)
+    auto pending = take.engine.pendingHostMismatch();
+    CHECK (pending.has_value() && *pending < 0.1);
+    take.engine.prepare (rate, blockSize);
+    take.host.play (at (1.2), at (1.5), away); // place B, more than a second later
+    pending = take.engine.pendingHostMismatch();
+    CHECK (pending.has_value() && *pending > 1.1);
+    take.engine.prepare (rate, blockSize);
+    take.host.play (0, at (1.0), away); // A again: the latest, shown
+    pending = take.engine.pendingHostMismatch();
+    CHECK (pending.has_value() && *pending < 0.1);
+
+    take.engine.acknowledgeHostMismatch();
+    CHECK (! take.engine.pendingHostMismatch().has_value());
+    // B was acknowledged too: found again, it is not reported
+    take.engine.prepare (rate, blockSize);
+    const auto serial = take.engine.hostMismatch().serial;
+    take.host.play (at (1.2), at (1.5), away);
+    CHECK (take.engine.hostMismatch().serial == serial + 1);
+    CHECK (! take.engine.pendingHostMismatch().has_value());
+}
+
+VM_TEST ("region sync: a mismatch not yet polled when a project is loaded is not reported for the new project")
+{
+    Take take;
+    CHECK (take.record());
+    if (take.id == 0) return;
+    const auto serial = take.engine.hostMismatch().serial;
+    take.host.play (0, at (1.0), take.shifted (2.0)); // nobody polls (no editor open)
+    CHECK (take.engine.hostMismatch().serial == serial + 1);
+    take.engine.newProject();
+    CHECK (! take.engine.pendingHostMismatch().has_value());
+
+    // nor one from before "Play Edits Anyway" when the check is switched on again
+    Take other;
+    CHECK (other.record());
+    if (other.id == 0) return;
+    other.host.play (0, at (1.0), other.shifted (2.0)); // not polled
+    other.engine.setHostMatchCheck (false);
+    other.engine.setHostMatchCheck (true);
+    CHECK (! other.engine.pendingHostMismatch().has_value());
 }
