@@ -207,7 +207,8 @@ namespace
         explicit Plan (const PreparedSource& src) : p (src), fs (src.sampleRate) {}
     };
 
-    void buildPlan (Plan& plan, const std::vector<Note>* notes, const std::vector<SourceRange>* removed, double offset)
+    void buildPlan (Plan& plan, const std::vector<Note>* notes, const std::vector<SourceRange>* removed,
+                    const std::vector<SourceRange>* material, double offset)
     {
         const double fs = plan.fs;
         if (notes != nullptr)
@@ -318,6 +319,30 @@ namespace
         }
         addGap (cursor, kFar);
 
+        // Does the source hold recorded audio all over [a, b) (local samples)? Outside the source and in the
+        // gaps between material ranges it is padding silence.
+        const double numFrames = double (plan.p.numFrames);
+        const auto hasAudio = [&] (double a, double b)
+        {
+            if (a < -0.5 || b > numFrames + 0.5) return false;
+            if (material == nullptr || material->empty()) return true;
+            for (const auto& m : *material)
+                if (m.start * fs <= a + 0.5 && b - 0.5 <= m.end * fs) return true;
+            return false;
+        };
+        const auto isNote = [&] (std::size_t r) { return regs[r].type == RegionType::NotePass || regs[r].type == RegionType::NoteProc; };
+        // Does region `other` play the source that continues note region r's source across their shared edge?
+        const auto continues = [&] (std::size_t r, std::size_t other)
+        {
+            const auto& g = plan.geoms[(std::size_t) regs[r].note];
+            const bool after = other > r;
+            if (regs[other].type == RegionType::Pass) return std::abs (after ? g.s1 - g.d1 : g.s0 - g.d0) < 0.01;
+            if (! isNote (other)) return false;
+            const auto& a = plan.geoms[(std::size_t) regs[after ? r : other].note];
+            const auto& b = plan.geoms[(std::size_t) regs[after ? other : r].note];
+            return std::abs (b.s0 - a.s1) < 0.01 && std::abs (b.d0 - a.d1) < 0.01;
+        };
+
         const double maxH = kCrossfade * fs;
         regs.front().inA = regs.front().inB = regs.front().b0;
         regs.back().outA = regs.back().outB = regs.back().b1;
@@ -332,6 +357,39 @@ namespace
             if (regs[r + 1].type == RegionType::Silent && regs[r].type != RegionType::Silent) centre -= h;
             regs[r].outA = regs[r + 1].inA = centre - h;
             regs[r].outB = regs[r + 1].inB = centre + h;
+            if (h == 0.0 || regs[r].type == RegionType::Silent || regs[r + 1].type == RegionType::Silent) continue;
+
+            // A note whose source has no audio beyond its edge would read silence in the half of the fade that
+            // lies outside it, and so start (end) at half its level with a step, unless its neighbour plays the
+            // very source that continues there. Its fade lies wholly inside it instead.
+            const double b = regs[r].b1;
+            bool insideNext = false, insidePrev = false;
+            if (isNote (r + 1) && ! continues (r + 1, r))
+            {
+                const auto& g = plan.geoms[(std::size_t) regs[r + 1].note];
+                insideNext = std::abs (b - g.d0) < 1.0 && ! hasAudio (g.s0 - h, g.s0); // (else it starts inside its slice)
+            }
+            if (isNote (r) && ! continues (r, r + 1))
+            {
+                const auto& g = plan.geoms[(std::size_t) regs[r].note];
+                insidePrev = ! hasAudio (g.s1, g.s1 + h);
+            }
+            if (insideNext)
+            {
+                regs[r + 1].inA = b;
+                regs[r + 1].inB = b + 2.0 * h;
+            }
+            if (insidePrev)
+            {
+                regs[r].outA = b - 2.0 * h;
+                regs[r].outB = b;
+            }
+            if (insideNext != insidePrev)
+            {
+                const double a = insideNext ? b : b - 2.0 * h;
+                regs[r].outA = regs[r + 1].inA = a;
+                regs[r].outB = regs[r + 1].inB = a + 2.0 * h;
+            }
         }
 
         // chains of processed notes that are contiguous on the timeline and in the source
@@ -1080,7 +1138,7 @@ bool renderTrack (const RenderRequest& r, std::vector<std::vector<float>>& out, 
     if (numCh == 0 || count == 0) return true;
 
     Plan plan (*p);
-    buildPlan (plan, r.notes, r.removedSource, r.trackOffset);
+    buildPlan (plan, r.notes, r.removedSource, r.material, r.trackOffset);
     const double fs = plan.fs;
     const i64 k0 = std::llround (r.startTime * sr); // output samples sit on the grid k / sr of the timeline
     constexpr i64 block = 16384;

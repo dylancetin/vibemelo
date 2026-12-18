@@ -693,3 +693,126 @@ VM_TEST ("deleted audio stays silent in place")
     const auto again = f.render (0.0, 3.0)[0];
     CHECK (std::equal (again.begin(), again.end(), src.begin()));
 }
+
+namespace
+{
+// A note recorded without its attack and release: the source starts and ends at full level in the middle of
+// a waveform (a transfer that began late, or a pass that stopped early). passes > 1 repeats it with
+// zero-filled gaps in between, the way transfer passes are merged, and lists the passes as material.
+Fixture hotEdges (int passes = 1, double gap = 0.3)
+{
+    Scene full;
+    full.dur = 1.5;
+    full.parts = { voiced (0.1, 1.3, 57.0) };
+    const auto x = renderScene (full);
+    const auto peakNear = [&] (double t)
+    {
+        const auto a = (std::size_t) std::llround (t * fs);
+        std::size_t best = a;
+        for (std::size_t i = a; i < a + 200; ++i)
+            if (std::abs (x[i]) > std::abs (x[best])) best = i;
+        return best;
+    };
+    const std::size_t a = peakNear (0.14), b = peakNear (1.2); // after the attack, before the release
+    const double len = double (b - a) / fs;
+    const auto gapLen = (std::size_t) std::llround (gap * fs);
+
+    Fixture f;
+    f.audio->sampleRate = fs;
+    f.audio->channels.emplace_back();
+    auto& y = f.audio->channels[0];
+    Scene sc;
+    for (int k = 0; k < passes; ++k)
+    {
+        if (k > 0) y.insert (y.end(), gapLen, 0.0f);
+        const double t0 = double (y.size()) / fs;
+        y.insert (y.end(), x.begin() + (std::ptrdiff_t) a, x.begin() + (std::ptrdiff_t) b);
+        sc.parts.push_back (voiced (t0, t0 + len, 57.0));
+        f.notes.push_back (makeNote ((NoteId) (k + 1), t0, t0 + len, 57.0f));
+        if (passes > 1) f.material.push_back ({ t0, t0 + len });
+    }
+    sc.dur = double (y.size()) / fs;
+    *f.pitch = trackOf (sc, y);
+    f.prepare();
+    return f;
+}
+
+double peakOf (const std::vector<float>& x, std::size_t a = 0, std::size_t b = ~(std::size_t) 0)
+{
+    double m = 0.0;
+    for (std::size_t i = a; i < std::min (b, x.size()); ++i) m = std::max (m, (double) std::abs (x[i]));
+    return m;
+}
+} // namespace
+
+VM_TEST ("a note whose source starts and ends at full level fades in and out when moved into silence")
+{
+    auto f = hotEdges();
+    const auto& src = f.src();
+    const double peak = peakOf (src), step = maxJump (src);
+    CHECK (std::abs (src.front()) > 0.8 * peak); // the source really starts and ends hot
+    CHECK (std::abs (src.back()) > 0.8 * peak);
+
+    const double len = double (src.size()) / fs;
+    f.notes[0].start = 1.5;
+    f.notes[0].end = 1.5 + len;
+    const auto out = f.render (0.0, len + 2.0)[0];
+    const auto d0 = (std::size_t) std::llround (1.5 * fs), d1 = d0 + src.size();
+    std::printf ("    source step %.3f, edge samples %.4f / %.4f, jumps in %.3f out %.3f\n", step, out[d0], out[d1 - 1],
+                 maxJump (out, d0 - 1, d0 + 1000), maxJump (out, d1 - 1000, d1 + 1));
+    CHECK (peakOf (out, 0, d0) == 0.0);    // nothing before the moved note (its old place included)
+    CHECK (peakOf (out, d1) == 0.0);       // nor after it
+    CHECK (std::abs (out[d0]) < 0.02 * peak); // starts from silence ...
+    CHECK (std::abs (out[d1 - 1]) < 0.02 * peak); // ... and ends in it
+    CHECK (maxJump (out, d0 - 1, d0 + 1000) < 1.2 * step); // without a step
+    CHECK (maxJump (out, d1 - 1000, d1 + 1) < 1.2 * step);
+    CHECK_NEAR (rmsOf (out, fs, 1.6, 1.4 + len) / rmsOf (src, fs, 0.1, len - 0.1), 1.0, 0.03);
+
+    // chunk independence across the fades
+    const auto t0 = double (d0 - 300) / fs, t1 = double (d1 + 300) / fs;
+    const auto edgeA = f.render (t0, 1.5 + 0.002)[0], edgeB = f.render (1.5 + 0.002, t1)[0];
+    std::vector<float> joined (edgeA);
+    joined.insert (joined.end(), edgeB.begin(), edgeB.end());
+    const auto whole = f.render (t0, t1)[0];
+    CHECK (maxDiff (joined, whole) == 0.0);
+
+    // the same at the edges of a material range: the zero-filled gap between two transfer passes is not audio
+    auto g = hotEdges (2);
+    const auto& src2 = g.src();
+    const double s0 = g.notes[1].srcStart, len2 = g.notes[1].srcEnd - s0;
+    g.notes[1].start = g.notes[1].srcEnd + 0.5;
+    g.notes[1].end = g.notes[1].start + len2;
+    const auto out2 = g.render (0.0, g.notes[1].end + 0.5)[0];
+    const auto e0 = (std::size_t) std::llround (g.notes[1].start * fs), e1 = (std::size_t) std::llround (g.notes[1].end * fs);
+    std::printf ("    material edges %.4f / %.4f, jumps in %.3f out %.3f\n", out2[e0], out2[e1 - 1],
+                 maxJump (out2, e0 - 1, e0 + 1000), maxJump (out2, e1 - 1000, e1 + 1));
+    CHECK (std::abs (src2[(std::size_t) std::llround (s0 * fs)]) > 0.8 * peak);
+    CHECK (std::abs (out2[e0]) < 0.02 * peak);
+    CHECK (std::abs (out2[e1 - 1]) < 0.02 * peak);
+    CHECK (maxJump (out2, e0 - 1, e0 + 1000) < 1.2 * step);
+    CHECK (maxJump (out2, e1 - 1000, e1 + 1) < 1.2 * step);
+    // the first pass is untouched
+    const auto firstEnd = (std::size_t) std::llround (g.notes[0].srcEnd * fs);
+    CHECK (std::equal (out2.begin(), out2.begin() + (std::ptrdiff_t) firstEnd, src2.begin()));
+}
+
+VM_TEST ("unedited notes at the edges of the source and of material ranges are unchanged")
+{
+    for (const int passes : { 1, 2 })
+    {
+        auto f = hotEdges (passes);
+        const auto& src = f.src();
+        const double len = double (src.size()) / fs;
+        const auto out = f.render (0.0, len)[0];
+        CHECK (out.size() == src.size());
+        CHECK (maxDiff (out, src) == 0.0);
+        // and with the whole track moved on the timeline
+        for (auto& n : f.notes)
+        {
+            n.start += 1.0;
+            n.end += 1.0;
+        }
+        const auto shifted = f.render (1.0, 1.0 + len, 0.0, 1.0)[0];
+        CHECK (maxDiff (shifted, src) == 0.0);
+    }
+}

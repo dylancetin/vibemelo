@@ -17,6 +17,9 @@ struct RenderRequest
     const PreparedSource* source = nullptr;
     const std::vector<Note>* notes = nullptr; // the track's notes (sorted by start, non-overlapping)
     const std::vector<SourceRange>* removedSource = nullptr; // Track::removedSource (may be null)
+    /** Source ranges (seconds) that hold recorded audio; the rest of the source is padding silence, e.g. the
+        gaps between transfer passes. Null or empty: all of the source. */
+    const std::vector<SourceRange>* material = nullptr;
     double trackOffset = 0.0;                 // Track::offset
     double startTime = 0.0;                   // timeline range to render, seconds
     double endTime = 0.0;
@@ -41,6 +44,10 @@ struct RenderRequest
       - "Moved / stretched" is read from the notes: a note whose time map is not the identity silences its
         source slice wherever no note covers it. Deleted audio is passed in removedSource and is silent
         in place the same way.
+      - A note's crossfade with a neighbour that plays other audio is centred on its edge, except where the
+        note's source has no audio beyond that edge (the start or end of the source or of a material range):
+        there it lies wholly inside the note, so that the note fades in (out) from silence instead of
+        starting at half its level with a step.
       - Inside a stretched note the audio follows noteSrcTimeAt at the note's ends and at its time handles;
         between them transients are kept at original speed and the rest takes up the difference.
 */
