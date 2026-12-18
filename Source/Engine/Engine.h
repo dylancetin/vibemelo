@@ -220,7 +220,9 @@ public:
           - release() is called (like the watchdog: hosts also re-prepare during playback, so if the next block
             is where that playback has got to, the take goes on), or
           - a project is loaded (loadState, loadProject, newProject).
-        Loading a project also drops passes that were recorded before it and not yet merged. Any thread. */
+        Loading a project also drops passes that were recorded before it and not yet merged.
+        Only realtime playback records (R1b-06): an offline bounce or freeze (process()'s nonRealtime) plays the
+        edits as if the transfer were disarmed, records nothing and leaves the transfer armed. Any thread. */
     void setTransferArmed (bool);
     bool isTransferArmed() const noexcept { return transferArmed.load(); }
     /** True while input is being recorded. Any thread. */
@@ -285,7 +287,7 @@ public:
             recorded); while the host is stopped, the own transport may play the same way; otherwise the input
             passes through.
         nonRealtime: the caller is an offline bounce; process() then waits for pending renders of the range
-        it is about to play (the only case in which it blocks).
+        it is about to play (the only case in which it blocks), and an armed transfer does not record.
     */
     void process (juce::AudioBuffer<float>& buffer, const HostTransport* host, bool nonRealtime = false);
 
@@ -453,7 +455,6 @@ private:
         std::uint64_t resumeSerial = 0;
         std::int64_t lastEnd = 0;     // timeline sample after the last recorded block
         double lastWallMs = 0.0;      // clock() when it was recorded
-        bool lastNonRealtime = false;
     } take;
 
     // audio thread only

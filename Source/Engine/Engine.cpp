@@ -14,8 +14,6 @@ namespace
 constexpr std::uint32_t trackColours[] = { 0xff35d0ba, 0xff60a5fa, 0xffa78bfa, 0xfff472b6, 0xfffbbf24, 0xff86efac, 0xfffb923c, 0xff94a3b8 };
 
 constexpr double nan = std::numeric_limits<double>::quiet_NaN();
-// an offline bounce that goes on after this long without calls (wall clock) is a new bounce
-constexpr double offlineResumeSeconds = 10.0;
 
 int defaultRenderThreads()
 {
@@ -1462,27 +1460,28 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     if (! std::isnan (locateTo) && ! hostPlaying) playPos = std::max<std::int64_t> (0, (std::int64_t) std::llround (locateTo * sr));
 
     // ---- transfer recording ----
-    bool armed = transferArmed.load (std::memory_order_relaxed);
+    // Only realtime playback records (R1b-06): an offline bounce or freeze renders the edits, as if disarmed,
+    // and leaves the transfer and the document alone. (A bounce over material would otherwise be recorded over
+    // it: the exported file would be the dry input and the edits there would be gone.)
+    bool armed = transferArmed.load (std::memory_order_relaxed) && ! nonRealtime;
     if (ownsRecorder)
     {
-        if (hostPlaying)
+        if (hostPlaying && nonRealtime)
+        {
+            recorder.endPass();
+            take.resumable = false; // a bounce is not the playback that a take ended by the watchdog belonged to
+        }
+        else if (hostPlaying)
         {
             if (! armed && take.resumable)
             {
                 // The watchdog ended the take while the host was silent. If this block is where playback that
                 // went on all along would be now, the host never stopped (it skipped this track for a while,
                 // e.g. between two regions): the take goes on. Anything else is a new playback.
-                bool continues = playPos >= take.lastEnd;
                 const double elapsed = std::max (0.0, nowMs - take.lastWallMs) * 0.001;
-                if (nonRealtime && take.lastNonRealtime)
-                    // an offline bounce runs at any speed: going forward is most of what can be checked, but
-                    // a later bounce (seconds later, with no stopped block between) is a new one
-                    continues = continues && elapsed <= offlineResumeSeconds;
-                else
-                {
-                    const double predicted = double (take.lastEnd) + elapsed * sr;
-                    continues = continues && std::abs (double (playPos) - predicted) <= (0.5 + 0.02 * elapsed) * sr;
-                }
+                const double predicted = double (take.lastEnd) + elapsed * sr;
+                const bool continues = playPos >= take.lastEnd
+                                       && std::abs (double (playPos) - predicted) <= (0.5 + 0.02 * elapsed) * sr;
                 take.resumable = false;
                 if (continues && armSerial.load() == take.resumeSerial)
                 {
@@ -1499,7 +1498,6 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
                 take.serial = armSerial.load();
                 take.lastEnd = playPos + n;
                 take.lastWallMs = nowMs;
-                take.lastNonRealtime = nonRealtime;
             }
             else
                 recorder.endPass();
