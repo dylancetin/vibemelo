@@ -28,16 +28,20 @@ double resolveExportSampleRate (const Document&, const ExportOptions&);
     Renders [startTime, endTime) in pieces and hands each piece to sink (channel pointers, number of frames).
     track 0 = stereo mix, otherwise one track (see ExportOptions::track). Tracks that are not analysed yet are
     silent, as in playback. progress may cancel by returning false; sink may stop by returning false.
-    sources (optional) avoids preparing sources the engine already prepared.
+    sources (optional) avoids preparing sources the engine already prepared. extras (optional) give the tracks'
+    material (TrackExtra::material), so that notes fade at its edges as in playback.
 */
 juce::Result renderOffline (const Document&, TrackId track, double sampleRate, double startTime, double endTime, float masterGainDb,
                             const std::function<bool (const float* const* channels, int numChannels, int numFrames)>& sink,
-                            const ProgressFn& progress = {}, SourceCache* sources = nullptr);
+                            const ProgressFn& progress = {}, SourceCache* sources = nullptr,
+                            const std::map<TrackId, TrackExtra>* extras = nullptr);
 
 /** Renders into memory. */
 juce::Result renderOffline (const Document&, TrackId track, double sampleRate, double startTime, double endTime,
-                            std::vector<std::vector<float>>& out, const ProgressFn& progress = {}, SourceCache* sources = nullptr);
+                            std::vector<std::vector<float>>& out, const ProgressFn& progress = {}, SourceCache* sources = nullptr,
+                            const std::map<TrackId, TrackExtra>* extras = nullptr);
 
 /** Renders into a file. On failure or cancel the partial file is removed. */
-juce::Result exportAudio (const Document&, const ExportOptions&, const ProgressFn& progress = {}, SourceCache* sources = nullptr);
+juce::Result exportAudio (const Document&, const ExportOptions&, const ProgressFn& progress = {}, SourceCache* sources = nullptr,
+                         const std::map<TrackId, TrackExtra>* extras = nullptr);
 } // namespace vm

@@ -205,7 +205,26 @@ bool RenderManager::setSampleRate (double newRate)
     return true;
 }
 
-bool RenderManager::sync (const Document& doc, const std::vector<TrackRange>& dirtyRanges)
+std::vector<SourceRange> renderMaterial (const std::map<TrackId, TrackExtra>* extras, TrackId id)
+{
+    std::vector<SourceRange> out;
+    if (extras == nullptr) return out;
+    const auto it = extras->find (id);
+    if (it == extras->end()) return out;
+    for (const auto& m : it->second.material)
+        if (m.end > m.start) out.push_back ({ m.start, m.end });
+    std::sort (out.begin(), out.end(), [] (const SourceRange& a, const SourceRange& b) { return a.start < b.start; });
+    std::size_t w = 0; // the renderer wants a crossfade wholly inside one range: abutting ranges are one
+    for (const auto& r : out)
+    {
+        if (w > 0 && r.start <= out[w - 1].end) out[w - 1].end = std::max (out[w - 1].end, r.end);
+        else out[w++] = r;
+    }
+    out.resize (w);
+    return out;
+}
+
+bool RenderManager::sync (const Document& doc, const std::vector<TrackRange>& dirtyRanges, const std::map<TrackId, TrackExtra>* extras)
 {
     bool cachesChanged = false;
     {
@@ -229,7 +248,11 @@ bool RenderManager::sync (const Document& doc, const std::vector<TrackRange>& di
             const bool isNew = s.cache == nullptr;
             const int channels = t.audio != nullptr ? int (std::clamp<std::size_t> (t.audio->numChannels(), 1, 2)) : 1;
             const bool sourceChanged = isNew || s.audio != t.audio || s.pitch != t.pitch;
-            const bool whole = sourceChanged || s.offset != t.offset;
+            auto material = renderMaterial (extras, t.id);
+            const bool materialChanged = s.material == nullptr || material.size() != s.material->size()
+                || ! std::equal (material.begin(), material.end(), s.material->begin(),
+                                 [] (const SourceRange& a, const SourceRange& b) { return a.start == b.start && a.end == b.end; });
+            const bool whole = sourceChanged || s.offset != t.offset || materialChanged;
 
             if (isNew || s.cache->numChannels() != channels)
             {
@@ -252,6 +275,7 @@ bool RenderManager::sync (const Document& doc, const std::vector<TrackRange>& di
             if (s.notes == nullptr || ! notesEqual (*s.notes, t.notes))
                 s.notes = std::make_shared<const std::vector<Note>> (t.notes);
             s.removed = std::make_shared<const std::vector<SourceRange>> (t.removedSource);
+            if (materialChanged) s.material = std::make_shared<const std::vector<SourceRange>> (std::move (material));
 
             if (s.audio == nullptr || s.pitch == nullptr) continue;
 
@@ -399,6 +423,7 @@ void RenderManager::run (Slot& slot)
         const auto source = best->source;
         const auto notes = best->notes;
         const auto removed = best->removed;
+        const auto material = best->material;
         const double offset = best->offset;
         lock.unlock();
 
@@ -407,6 +432,7 @@ void RenderManager::run (Slot& slot)
         request.source = source.get();
         request.notes = notes.get();
         request.removedSource = removed.get();
+        request.material = material.get();
         request.trackOffset = offset;
         request.startTime = double (bestBlock) * double (TrackCache::blockSize) / sr;
         request.endTime = double (bestBlock + 1) * double (TrackCache::blockSize) / sr;

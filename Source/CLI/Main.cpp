@@ -449,7 +449,8 @@ int renderCommand (int argc, char** argv)
     const auto start = std::chrono::steady_clock::now();
     {
         Progress progress ("Rendering", args.has ("quiet"));
-        const auto result = renderOffline (doc, options.track, rate, 0.0, -1.0, rendered, std::ref (progress));
+        const auto result = renderOffline (doc, options.track, rate, 0.0, -1.0, rendered, std::ref (progress), nullptr,
+                                          &project.state.extras);
         if (result.failed()) throw Failure { result.getErrorMessage() };
     }
     const double renderSeconds = secondsSince (start);

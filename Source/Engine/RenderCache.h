@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -57,6 +58,10 @@ private:
     std::array<std::atomic<Table*>, tableSize> tables; // allocated on demand, freed with the cache
 };
 
+/** The source ranges of a track that hold material (TrackExtra::material, sorted and merged), for
+    RenderRequest::material. Empty (= all of the track's audio) without extras or material ranges. */
+std::vector<SourceRange> renderMaterial (const std::map<TrackId, TrackExtra>* extras, TrackId);
+
 /** Thread-safe store of PreparedSource objects, so that undo / redo and export do not prepare a source twice. */
 class SourceCache
 {
@@ -95,9 +100,10 @@ public:
     double sampleRate() const noexcept { return rate.load(); }
 
     /** Brings the render inputs in line with the document and schedules the given ranges (plus whole tracks
-        whose audio, analysis or offset changed). Returns true if a track got a new TrackCache object, in which
-        case the caller must hand the new caches to the audio thread. */
-    bool sync (const Document&, const std::vector<TrackRange>& dirty);
+        whose audio, analysis, offset or material changed). extras (may be null) give the tracks' material.
+        Returns true if a track got a new TrackCache object, in which case the caller must hand the new caches
+        to the audio thread. */
+    bool sync (const Document&, const std::vector<TrackRange>& dirty, const std::map<TrackId, TrackExtra>* extras = nullptr);
 
     /** The cache of a track (null if unknown). Stable until sync() / setSampleRate() return true. */
     std::shared_ptr<TrackCache> cacheFor (TrackId) const;
@@ -128,6 +134,7 @@ private:
         std::shared_ptr<const PreparedSource> source;
         std::shared_ptr<const std::vector<Note>> notes;
         std::shared_ptr<const std::vector<SourceRange>> removed;
+        std::shared_ptr<const std::vector<SourceRange>> material;
         double offset = 0.0;
         double loTime = 0.0, hiTime = 0.0; // extent of the track's material on the timeline at the last sync
         std::set<std::int64_t> dirty;

@@ -16,7 +16,8 @@ double resolveExportSampleRate (const Document& doc, const ExportOptions& option
 
 juce::Result renderOffline (const Document& doc, TrackId trackId, double sampleRate, double startTime, double endTime, float masterGainDb,
                             const std::function<bool (const float* const*, int, int)>& sink,
-                            const ProgressFn& progress, SourceCache* sources)
+                            const ProgressFn& progress, SourceCache* sources,
+                            const std::map<TrackId, TrackExtra>* extras)
 {
     if (! (sampleRate > 0.0)) return juce::Result::fail ("Invalid sample rate");
     const Track* single = trackId != 0 ? doc.findTrack (trackId) : nullptr;
@@ -28,6 +29,7 @@ juce::Result renderOffline (const Document& doc, TrackId trackId, double sampleR
     {
         const Track* track = nullptr;
         std::shared_ptr<const PreparedSource> source;
+        std::vector<SourceRange> material;
         StereoGain gain;
     };
     SourceCache localSources;
@@ -43,6 +45,7 @@ juce::Result renderOffline (const Document& doc, TrackId trackId, double sampleR
         item.gain = trackMixGain (t, anySolo);
         if (single == nullptr && item.gain.left == 0.0f && item.gain.right == 0.0f) continue;
         item.source = sources->get (t.audio, t.pitch);
+        item.material = renderMaterial (extras, t.id);
         if (item.source != nullptr) items.push_back (std::move (item));
     }
 
@@ -68,6 +71,7 @@ juce::Result renderOffline (const Document& doc, TrackId trackId, double sampleR
             request.source = item.source.get();
             request.notes = &item.track->notes;
             request.removedSource = &item.track->removedSource;
+            request.material = &item.material;
             request.trackOffset = item.track->offset;
             request.startTime = double (pos) / sampleRate;
             request.endTime = double (pos + n) / sampleRate;
@@ -92,7 +96,8 @@ juce::Result renderOffline (const Document& doc, TrackId trackId, double sampleR
 }
 
 juce::Result renderOffline (const Document& doc, TrackId track, double sampleRate, double startTime, double endTime,
-                            std::vector<std::vector<float>>& out, const ProgressFn& progress, SourceCache* sources)
+                            std::vector<std::vector<float>>& out, const ProgressFn& progress, SourceCache* sources,
+                            const std::map<TrackId, TrackExtra>* extras)
 {
     out.clear();
     return renderOffline (doc, track, sampleRate, startTime, endTime, 0.0f,
@@ -103,10 +108,11 @@ juce::Result renderOffline (const Document& doc, TrackId track, double sampleRat
                                   out[std::size_t (c)].insert (out[std::size_t (c)].end(), channels[c], channels[c] + numFrames);
                               return true;
                           },
-                          progress, sources);
+                          progress, sources, extras);
 }
 
-juce::Result exportAudio (const Document& doc, const ExportOptions& options, const ProgressFn& progress, SourceCache* sources)
+juce::Result exportAudio (const Document& doc, const ExportOptions& options, const ProgressFn& progress, SourceCache* sources,
+                          const std::map<TrackId, TrackExtra>* extras)
 {
     const double rate = resolveExportSampleRate (doc, options);
     const Track* single = options.track != 0 ? doc.findTrack (options.track) : nullptr;
@@ -119,7 +125,7 @@ juce::Result exportAudio (const Document& doc, const ExportOptions& options, con
     auto result = renderOffline (doc, options.track, rate, options.startTime, options.endTime, options.masterGainDb,
                                  [&writer] (const float* const* data, int numChannels, int numFrames)
                                  { return writer->writeFromFloatArrays (data, numChannels, numFrames); },
-                                 progress, sources);
+                                 progress, sources, extras);
     writer.reset();
     if (result.failed()) options.file.deleteFile();
     return result;
