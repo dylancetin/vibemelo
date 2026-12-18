@@ -122,23 +122,29 @@ struct Take
     }
 };
 
-/** The melody with breaths and sibilants: high-passed noise bursts between the tones and at their starts. Their
-    high frequencies no longer correlate when the host's audio is off by a sample. */
+/** The melody as a microphone records it: room tone at -66 dBFS throughout, breaths and sibilants (high-passed
+    noise bursts) in every other gap between the tones and at their starts. The bursts' high frequencies no longer
+    correlate when the host's audio is off by a sample; the quiet gaps are where a little noise added to the
+    host's audio outweighs what was recorded. */
 std::shared_ptr<AudioData> breathyMelody()
 {
     auto a = makeAudio (1.5, rate, 1, 2);
     auto& x = a->channels[0];
     std::mt19937 random (7);
     std::uniform_real_distribution<float> white (-1.0f, 1.0f);
+    std::normal_distribution<float> room (0.0f, 0.0005f);
     float previous = 0.0f;
     for (std::size_t i = 0; i < x.size(); ++i)
     {
-        const double local = std::fmod (double (i) / rate, 0.42); // tones of 0.34 s every 0.42 s (see makeAudio)
+        const double t = double (i) / rate;
+        const double local = std::fmod (t, 0.42); // tones of 0.34 s every 0.42 s (see makeAudio)
+        const bool breath = int (t / 0.42) % 2 == 0;
         const float w = white (random);
         const float hiss = 0.5f * (w - previous);
         previous = w;
-        if (local >= 0.345 && local < 0.415) x[i] += 0.15f * hiss;  // a breath or an "s" before the next tone
-        else if (local < 0.03) x[i] += 0.08f * hiss;                  // a consonant at its start
+        x[i] += room (random);
+        if (breath && local >= 0.345 && local < 0.415) x[i] += 0.15f * hiss; // a breath or an "s" before the next tone
+        else if (local < 0.03) x[i] += 0.08f * hiss;                          // a consonant at its start
     }
     return a;
 }
@@ -161,9 +167,11 @@ std::vector<std::pair<const char*, std::vector<float>>> harmlessChanges (const s
     delayed.pop_back();
     out.emplace_back ("delayed by a sample", std::move (delayed));
 
-    auto noisy = x; // uncorrelated noise at -60 dBFS (an analogue-emulation strip before VibeMelo)
+    // uncorrelated noise at -60 dBFS RMS in the mix the plugin judges (an analogue-emulation strip before
+    // VibeMelo; the hosts in these tests play the right channel at half level: the mix is at 0.75)
+    auto noisy = x;
     std::mt19937 random (11);
-    std::normal_distribution<float> gauss (0.0f, 0.001f);
+    std::normal_distribution<float> gauss (0.0f, 0.001f / 0.75f);
     for (auto& v : noisy) v += gauss (random);
     out.emplace_back ("noise at -60 dBFS", std::move (noisy));
 
@@ -377,7 +385,7 @@ VM_TEST ("region sync: the real vocal replayed with small changes is the same au
     // 8 s of singing, mixed to mono
     auto audio = std::make_shared<AudioData>();
     audio->sampleRate = rate;
-    const auto frames = std::min<std::size_t> (file->numFrames(), (std::size_t) at (8.0));
+    const auto frames = std::min<std::size_t> (file->numFrames(), (std::size_t) at (24.0));
     audio->channels.assign (1, std::vector<float> (frames, 0.0f));
     for (const auto& ch : file->channels)
         for (std::size_t i = 0; i < frames; ++i) audio->channels[0][i] += ch[i] / float (file->channels.size());
