@@ -34,6 +34,8 @@ private:
     juce::String message, hint, activity, selection, format;
     bool activityBusy = false;
     int messageTicks = 0;
+    std::uint32_t seenPlayRefusals = 0;
+    std::uint64_t seenTransfers = 0;
 };
 
 /** Card shown over the empty note editor: how to get audio in, or the progress of the first import. */

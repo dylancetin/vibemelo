@@ -71,6 +71,11 @@ public:
     {
         bool autoUpdate = true; // run update() from a timer (needs a message loop)
         int renderThreads = 0;  // 0 = pick from the number of CPU cores
+        /** A plugin instance: isHosted() is true from the start, before the host has called process(). */
+        bool hosted = false;
+        /** Milliseconds of a monotonic clock, for the host watchdog (see process()). Must be safe to call on
+            the audio thread. nullptr = juce::Time::getMillisecondCounterHiRes. For tests. */
+        double (*clock)() = nullptr;
     };
 
     Engine();
@@ -128,7 +133,11 @@ public:
     // ---- transport (any thread unless noted) ---------------------------------------------------------
 
     /** Starts the engine's own transport at position(). Ignored while a host is playing. Stops by itself at
-        the end of the document unless cycling. */
+        the end of the document unless cycling.
+        In a plugin the own transport can only run while the host keeps calling process() with its transport
+        stopped (most hosts do; Logic does not for a track that is not live). If the host is not processing,
+        play() does nothing and localPlayRefusals() counts up, so the UI can explain why; the same happens when
+        the host stops processing while the own transport runs. */
     void play();
     void stop();
     void togglePlay() { isPlaying() ? stop() : play(); }
@@ -136,6 +145,10 @@ public:
     bool isPlaying() const noexcept { return playing.load(); }
     /** True while audio is moving: own transport or host playback. */
     bool isRunning() const noexcept { return isPlaying() || isHostPlaying(); }
+    /** Plugin: true if the host has called process() recently (or is inside it). Any thread. */
+    bool isHostProcessing() const noexcept;
+    /** Counts the times the own transport could not run because the host is not processing (see play()). Any thread. */
+    std::uint32_t localPlayRefusals() const noexcept { return playRefusals.load(); }
     /** Moves the playhead (seconds). While a host plays, the host's position wins. */
     void locate (double seconds);
     /** Playhead in seconds on the document timeline. Poll it from a UI timer; it is not sent to listeners. */
@@ -169,8 +182,19 @@ public:
     // ---- plugin "transfer" ----------------------------------------------------------------------------
 
     /** Arms / disarms the transfer: while armed and the host plays, the plugin's input is recorded into the
-        active track at the host's timeline position (a new track if there is none). When the host stops, the
-        recorded pass is analysed and appears as the undo step "Transfer". Any thread. */
+        active track at the host's timeline position (a new track if there is none). Each uninterrupted stretch
+        of input is a pass; every pass is analysed and appears as the undo step "Transfer".
+
+        A "take" is one host playback with the transfer armed. When it ends the transfer disarms by itself, so
+        that the next playback plays the edits instead of recording over them. A take ends when
+          - a block arrives with the host stopped, or
+          - the host stops calling process() for a while (host watchdog, run by update()): hosts such as Logic
+            stop processing an effect on a track without regions under the playhead, so the "stopped" block
+            may never come. If the host was in fact still playing and calls process() again at the position
+            that continued playback would have reached (e.g. the next region of the track), the take goes on:
+            the transfer re-arms itself and records that too. A new playback (any other position) does not.
+          - release() is called, or a project is loaded (loadState, loadProject, newProject).
+        Loading a project also drops passes that were recorded before it and not yet merged. Any thread. */
     void setTransferArmed (bool);
     bool isTransferArmed() const noexcept { return transferArmed.load(); }
     /** True while input is being recorded. Any thread. */
@@ -178,6 +202,14 @@ public:
     /** True if process() is being driven by a host transport (plugin), false for the standalone. Any thread. */
     bool isHosted() const noexcept { return hosted.load(); }
     bool isHostPlaying() const noexcept { return hostPlayingNow.load(); }
+
+    /** What the last finished transfer did, for the UI. Message thread. */
+    struct TransferNotice
+    {
+        std::uint64_t serial = 0;     // counts finished transfers
+        int replacedEditedNotes = 0;  // edited notes whose audio was recorded over (Undo brings them back)
+    };
+    TransferNotice lastTransferNotice() const noexcept { return transferNotice; }
 
     // ---- audio (see THREADING) ---------------------------------------------------------------------------
 
@@ -251,10 +283,16 @@ private:
     void collectRecordedPasses();
     void submitPass (PassAssembly&);
     void followHostTempo();
+    void checkHostWatchdog();
+    double hostTimeoutMs() const noexcept;
+    double now() const noexcept { return clock != nullptr ? clock() : juce::Time::getMillisecondCounterHiRes(); }
+    void endTake (bool hostMayStillPlay);
+    void takeRecorderBlocking() noexcept;
     void applyProject (ProjectData);
     void applySampleRate();
     void notifyTransport();
-    void processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap);
+    void processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap,
+                       bool ownsRecorder, double nowMs, bool nonRealtime);
     void mixSegment (const MixSnapshot&, std::int64_t pos, int n, int offsetInChunk, int chunkLength) noexcept;
 
     // message thread
@@ -271,6 +309,9 @@ private:
     int importErrors = 0;
     juce::File currentFile;
     std::unique_ptr<PassAssembly> assembly;
+    std::uint64_t discardPassesUpTo = 0; // passes with these ids were recorded before a project load
+    TransferNotice transferNotice;
+    double lastGesturePublish = 0.0;
     std::uint64_t auditionSerial = 0;
     int colourIndex = 0;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
@@ -314,8 +355,29 @@ private:
     std::atomic<float> masterDb { 0.0f };
     std::atomic<float> peakLeft { 0.0f }, peakRight { 0.0f };
     std::atomic<double> hostBpm { 0.0 };
+    std::atomic<std::uint64_t> armSerial { 0 };    // counts setTransferArmed calls
+    std::atomic<std::uint32_t> playRefusals { 0 };
+    std::atomic<double> lastProcessMs { -1.0e300 }; // clock() when process() last returned
+    std::atomic<double> lastBlockMs { 0.0 };        // duration of the last block
+    double (*clock)() = nullptr;
+    /** Who may use the recorder and the take state: 0 nobody, 1 the audio thread (inside process()), 2 another
+        thread ending a take. The audio thread never waits for it: if it is taken it skips recording a block. */
+    std::atomic<int> recorderOwner { 0 };
     std::atomic<int> hostSigNum { 0 }, hostSigDen { 0 };
     TransferRecorder recorder;
+
+    // take state (owned with the recorder, see recorderOwner)
+    struct Take
+    {
+        bool active = false;          // something was recorded since the transfer was armed
+        std::uint64_t serial = 0;     // armSerial while recording
+        // a take ended by the watchdog may go on if the host was in fact still playing (see setTransferArmed)
+        bool resumable = false;
+        std::uint64_t resumeSerial = 0;
+        std::int64_t lastEnd = 0;     // timeline sample after the last recorded block
+        double lastWallMs = 0.0;      // clock() when it was recorded
+        bool lastNonRealtime = false;
+    } take;
 
     // audio thread only
     juce::HeapBlock<float> scratch;

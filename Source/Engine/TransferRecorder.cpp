@@ -40,6 +40,7 @@ void TransferRecorder::flush (bool endOfPass) noexcept
     e.numChannels = passChannels;
     e.sampleRate = passRate;
     e.endOfPass = endOfPass;
+    e.passId = passCounter.load (std::memory_order_relaxed);
     if (push (e))
         current = nullptr;
     else
@@ -63,6 +64,7 @@ void TransferRecorder::record (const float* const* input, int numChannels, int n
     if (! active.load (std::memory_order_relaxed))
     {
         active.store (true, std::memory_order_relaxed);
+        passCounter.fetch_add (1, std::memory_order_acq_rel);
         passRate = sampleRate;
         passChannels = numChannels;
     }

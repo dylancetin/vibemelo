@@ -7,6 +7,8 @@ StatusBar::StatusBar (AppContext& c) : ctx (c)
 {
     ctx.session.addListener (this);
     ctx.view.addChangeListener (this);
+    seenPlayRefusals = ctx.engine.localPlayRefusals();
+    seenTransfers = ctx.engine.lastTransferNotice().serial;
     update();
     startTimerHz (4);
 }
@@ -30,6 +32,19 @@ void StatusBar::timerCallback()
     {
         message.clear();
         repaint();
+    }
+
+    if (const auto refusals = ctx.engine.localPlayRefusals(); refusals != seenPlayRefusals)
+    {
+        seenPlayRefusals = refusals;
+        showMessage ("The host is not running VibeMelo while it is stopped: start playback in the host to hear the edits");
+    }
+    if (const auto notice = ctx.engine.lastTransferNotice(); notice.serial != seenTransfers)
+    {
+        seenTransfers = notice.serial;
+        if (notice.replacedEditedNotes > 0)
+            showMessage ("The transfer recorded over " + juce::String (notice.replacedEditedNotes)
+                         + (notice.replacedEditedNotes == 1 ? " edited note" : " edited notes") + ". Undo brings the edits back.");
     }
     update();
 }
@@ -196,7 +211,7 @@ void EmptyState::paint (juce::Graphics& g)
     else
     {
         title = "Transfer audio from your host";
-        body = "1.  Arm the transfer.\n2.  Play the passage you want to edit in your host.\n3.  Stop the host: the passage appears here as notes.\n\nFrom then on VibeMelo plays the edited audio in place of the track. You can also drop an audio file here.";
+        body = "1.  Arm the transfer.\n2.  Play the passage you want to edit in your host.\n3.  Stop the host: the passage appears here as notes, and the transfer disarms.\n\nFrom then on VibeMelo plays the edited audio in place of the track. You can also drop an audio file here.";
     }
     g.setColour (theme::text);
     g.setFont (theme::font (16.0f, true));

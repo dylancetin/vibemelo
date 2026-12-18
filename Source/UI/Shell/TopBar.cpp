@@ -208,7 +208,7 @@ void TransferButton::tick()
     const auto keys = shortcutText (Command::ToggleTransfer);
     const auto suffix = keys.isEmpty() ? juce::String() : "  (" + keys + ")";
     setTooltip (state == 2 ? "Recording the host's audio. Stop the host to finish; the passage is then analysed."
-                           : state == 1 ? "Armed: start playback in the host to record the passage. Click to disarm." + suffix
+                           : state == 1 ? "Armed: start playback in the host to record the passage. It disarms when the host stops. Click to disarm." + suffix
                                         : "Arm the transfer, then play the passage in your host: VibeMelo records it and turns it into notes." + suffix);
     if (state == 1)
     {

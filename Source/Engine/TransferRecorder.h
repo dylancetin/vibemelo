@@ -17,7 +17,9 @@ namespace vm
     A "pass" is one uninterrupted stretch of host playback. A jump of the host position (loop, locate) ends
     the pass and starts a new one.
 
-    Audio thread: record(), endPass(). Message thread: service(), pop(), recycle().
+    Audio thread: record(), endPass(). Message thread: service(), pop(), recycle(). The audio-thread functions
+    may also be called from another thread if the caller makes sure that the audio thread is not inside them
+    (the Engine hands the recorder over with an atomic flag, see Engine::process).
 */
 class TransferRecorder
 {
@@ -37,6 +39,7 @@ public:
         int numChannels = 0;
         double sampleRate = 0.0;
         bool endOfPass = false;
+        std::uint64_t passId = 0;       // which pass this belongs to (see lastPassId())
     };
 
     TransferRecorder();
@@ -51,6 +54,9 @@ public:
     /** Any thread. */
     bool isRecording() const noexcept { return active.load (std::memory_order_relaxed); }
     bool overflowed() const noexcept { return overflow.load (std::memory_order_relaxed); }
+    /** Any thread. Id of the most recently started pass (passes are numbered 1, 2, ...; 0 = none yet). Events
+        carry the id of their pass, so a consumer can drop passes that started before some moment. */
+    std::uint64_t lastPassId() const noexcept { return passCounter.load (std::memory_order_acquire); }
 
     /** Message thread, regularly (about 30 times a second): tops up the stock of empty chunks. */
     void service();
@@ -77,5 +83,6 @@ private:
     int fill = 0, passChannels = 0;
     double passRate = 0.0;
     std::atomic<bool> active { false }, overflow { false };
+    std::atomic<std::uint64_t> passCounter { 0 };
 };
 } // namespace vm
