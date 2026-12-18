@@ -377,11 +377,16 @@ void NoteEditorPanel::timerCallback()
 {
     const double position = ctx.engine.position();
     if (position == lastPosition) return;
+    const bool firstTick = lastPosition < 0.0;
     lastPosition = position;
 
-    // follow: turn the page when the playhead leaves the view
+    // follow: turn the page when the playhead leaves the view. While stopped the playhead only moves when it is
+    // located (Go to Start / End, the host's cursor): bring it into view then too, so the cursor is never lost
+    // off-screen. Not on the first tick, which would override the view a reopened editor restores.
     auto& v = ctx.view;
-    if (v.followPlayhead && ctx.engine.isRunning() && ! canvas->isDragging() && ! juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown() && canvas->getWidth() > 0)
+    const bool running = ctx.engine.isRunning();
+    const bool follow = running ? v.followPlayhead && ! juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown() : ! firstTick;
+    if (follow && ! canvas->isDragging() && canvas->getWidth() > 0)
     {
         const double x = v.xForTime (position), w = canvas->getWidth();
         if (x < 0.0 || x > w * 0.94)
