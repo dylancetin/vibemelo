@@ -12,7 +12,8 @@ cross-platform (macOS, Windows, Linux). Development and verification happen on t
   music math). Built as static lib `vm_core`.
 - `Source/Engine/` — JUCE, no GUI: session, undo, background analysis and rendering, playback, file I/O, project files.
 - `Source/Plugin/` — `juce::AudioProcessor`. `Source/UI/` — all components. `Source/CLI/` — `vibemelo-cli`.
-- `Tests/Core/<Area>/*.cpp` → `vm_test_<area>` (no JUCE). `Tests/Engine/*.cpp` → `vm_test_engine`. Kit: `Tests/TestKit.h`.
+- `Tests/Core/<Area>/*.cpp` → `vm_test_<area>` (no JUCE). `Tests/Engine/*.cpp` → `vm_test_engine`.
+  `Tests/UI/*.cpp` → `vm_test_ui` (windowless UI logic; add the UI sources it needs to its target). Kit: `Tests/TestKit.h`.
 - Sources are globbed (`CONFIGURE_DEPENDS`): adding a file needs no CMake edit. Includes are relative to `Source/`
   (`#include "Core/Model/Types.h"`).
 - `melodyne-screenshots/` (gitignored) — reference screenshots of an existing commercial editor with `INDEX.md` describing

@@ -2,6 +2,8 @@
 #include "UI/NoteEditor/NoteEditorPanel.h"
 #include "UI/Panels/Dialogs.h"
 #include "UI/Panels/InspectorPanel.h"
+#include "UI/Shell/CommandInfo.h"
+#include "UI/Shell/EditorSize.h"
 #include "UI/Shell/MenuModel.h"
 #include "UI/Shell/ShellActions.h"
 #include "UI/Shell/ShellLayout.h"
@@ -18,6 +20,58 @@ namespace
 constexpr int menuBarHeight = 26;
 constexpr int splitterWidth = 5;
 constexpr int minCentreWidth = 360;
+
+/**
+    The editor's resize corner in a host. JUCE's own corner only takes clicks in its bottom-right triangle, the part
+    that the rounded corner of a macOS window clips off, so in Logic the grip was half hidden and could not be
+    grabbed. This one takes the mouse in its whole square and draws its lines clear of the corner.
+*/
+class ResizeGrip final : public juce::ResizableCornerComponent
+{
+public:
+    static constexpr int size = 22, inset = 6;
+    using juce::ResizableCornerComponent::ResizableCornerComponent;
+    std::function<void()> onDragStart; // before the drag takes the editor's bounds and limits
+
+    bool hitTest (int, int) override { return true; }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (onDragStart) onDragStart();
+        juce::ResizableCornerComponent::mouseDown (e);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.setColour (isMouseOverOrDragging() ? theme::accent : theme::textDim.withMultipliedAlpha (0.8f));
+        const auto right = float (getWidth() - inset), bottom = float (getHeight() - inset);
+        for (const float d : { 4.0f, 8.0f, 12.0f })
+            g.drawLine (right - d, bottom, right, bottom - d, 1.25f);
+    }
+};
+
+/** Which host's key commands come before ours (see hostTakesKey). */
+HostKeys detectHostKeys()
+{
+    if (standaloneBridge().previewHostUi) // screenshot aid: standalone option --host-ui=logic
+        return standaloneBridge().previewLogicKeys ? HostKeys::Logic : HostKeys::None;
+    const juce::PluginHostType host;
+    if (host.isLogic() || host.isGarageBand() || host.isMainStage()
+        || juce::PluginHostType::hostIdReportedByWrapper.containsIgnoreCase ("logic")
+        || juce::PluginHostType::getHostPath().containsIgnoreCase ("Logic"))
+        return HostKeys::Logic;
+    return HostKeys::None;
+}
+
+/** The user area of the display the editor is about to open on: the one under the mouse (the user just clicked
+    in the host to open it), else the main display; empty if there is no display. */
+juce::Rectangle<int> openingDisplayArea()
+{
+    const auto& displays = juce::Desktop::getInstance().getDisplays();
+    if (const auto* d = displays.getDisplayForPoint (juce::Desktop::getMousePosition())) return d->userArea;
+    if (const auto* d = displays.getPrimaryDisplay()) return d->userArea;
+    return {};
+}
 
 bool usesNativeMenuBar (bool standalone)
 {
@@ -149,7 +203,7 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
         topBar.setBounds (r.removeFromTop (theme::topBarHeight));
         toolBar.setBounds (r.removeFromTop (theme::toolBarHeight));
         auto status = r.removeFromBottom (StatusBar::height);
-        if (! ctx.standalone) status.removeFromRight (16); // room for the host window's resize corner
+        if (! ctx.standalone) status.removeFromRight (ResizeGrip::size); // room for the resize corner
         statusBar.setBounds (status);
 
         // side panels give way when the window is too narrow for both
@@ -236,20 +290,40 @@ VibeMeloEditor::VibeMeloEditor (VibeMeloProcessor& p) : AudioProcessorEditor (p)
     setComponentID (editorComponentId);
     setOpaque (true);
     setWantsKeyboardFocus (true);
+    // before the shell builds its menus and tooltips: they leave out the keys the host takes
+    if (! p.isStandalone() || standaloneBridge().previewHostUi) setHostKeys (detectHostKeys());
     shell = std::make_unique<Shell> (*this, p);
     setLookAndFeel (&shell->lookAndFeel->lookAndFeel);
 
-    // In a host the window is resized through the editor (the size is remembered per instance in the session's
-    // UI state); the standalone's window does the resizing itself.
-    const bool standalone = shell->ctx.standalone;
-    setResizable (true, ! standalone);
-    setResizeLimits (ShellLayout::minEditorWidth, ShellLayout::minEditorHeight, 16000, 10000);
-    setSize (shell->layout.editorWidth, shell->layout.editorHeight);
+    // The size is remembered per instance in the session's UI state. The standalone's window does the resizing
+    // itself. In a host the editor fits the display it opens on, the host may resize it (VST3), and the editor's
+    // own grip resizes it (AU hosts like Logic only resize a plugin view through the plugin).
+    if (shell->ctx.standalone)
+    {
+        setResizable (true, false);
+        setResizeLimits (ShellLayout::minEditorWidth, ShellLayout::minEditorHeight, 16000, 10000);
+        setSize (juce::jmax (ShellLayout::minEditorWidth, shell->layout.editorWidth), juce::jmax (ShellLayout::minEditorHeight, shell->layout.editorHeight));
+    }
+    else
+    {
+        const auto limits = EditorSize::forDisplay (openingDisplayArea());
+        const auto size = limits.openingSize (shell->layout.editorSizeRemembered, { shell->layout.editorWidth, shell->layout.editorHeight });
+        setResizable (true, false);
+        setResizeLimits (limits.minW, limits.minH, limits.maxW, limits.maxH);
+        auto corner = std::make_unique<ResizeGrip> (this, getConstrainer());
+        // the window may have been moved to another display since it opened: resize within the one it is on now
+        corner->onDragStart = [this] { fitLimitsToDisplay(); };
+        corner->setAlwaysOnTop (true);
+        addAndMakeVisible (*corner);
+        grip = std::move (corner);
+        setSize (size.x, size.y);
+    }
 }
 
 VibeMeloEditor::~VibeMeloEditor()
 {
     setLookAndFeel (nullptr);
+    grip.reset();
     shell.reset();
 }
 
@@ -270,8 +344,23 @@ bool VibeMeloEditor::handleShortcut (const juce::KeyPress& key)
         return true;
     }
    #endif
-    if (const auto command = commandForKey (key)) return shell->ctx.commands.perform (*command);
-    return false;
+    // Our keys are used up even when their command can't run now (Delete with nothing selected): passed on, the
+    // host would act on them, e.g. Logic deletes its selected region. Transport keys are ours only while our
+    // Play / Stop can run (canRunLocalTransport); otherwise Space etc. go to the host and start its transport.
+    if (! editorOwnsKey (key, shell->ctx.commands)) return false;
+    if (const auto command = commandForKey (key)) shell->ctx.commands.perform (*command);
+    return true;
+}
+
+void VibeMeloEditor::fitLimitsToDisplay()
+{
+    const auto* display = juce::Desktop::getInstance().getDisplays().getDisplayForRect (getScreenBounds());
+    const auto* current = getConstrainer();
+    if (display == nullptr || current == nullptr) return;
+    const auto limits = EditorSize::forDisplay (display->userArea);
+    if (limits.minW != current->getMinimumWidth() || limits.minH != current->getMinimumHeight() || limits.maxW != current->getMaximumWidth()
+        || limits.maxH != current->getMaximumHeight())
+        setResizeLimits (limits.minW, limits.minH, limits.maxW, limits.maxH);
 }
 
 bool VibeMeloEditor::keyPressed (const juce::KeyPress& key) { return handleShortcut (key); }
@@ -303,7 +392,10 @@ void VibeMeloEditor::resized()
 {
     if (shell == nullptr) return;
     shell->layoutComponents();
-    if (getWidth() >= ShellLayout::minEditorWidth && getHeight() >= ShellLayout::minEditorHeight
+    if (grip != nullptr) grip->setBounds (getLocalBounds().removeFromRight (ResizeGrip::size).removeFromBottom (ResizeGrip::size));
+    // remember any size the limits allow (in a host they can be below the standalone's minimum, see EditorSize)
+    const auto* limits = getConstrainer();
+    if (limits != nullptr && getWidth() >= limits->getMinimumWidth() && getHeight() >= limits->getMinimumHeight()
         && (shell->layout.editorWidth != getWidth() || shell->layout.editorHeight != getHeight()))
     {
         shell->layout.editorWidth = getWidth();

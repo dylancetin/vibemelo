@@ -40,8 +40,15 @@ public:
                 group = info.group;
                 rows.push_back ({ group, {}, true });
             }
-            rows.push_back ({ nameFor (info), describeKey (info.keys.front()), false });
+            // a key the host takes (Logic's screenset keys) is listed greyed out; an alternative key replaces it
+            const auto shown = displayedKey (info.id);
+            const bool taken = ! shown.isValid();
+            rows.push_back ({ nameFor (info), describeKey (taken ? info.keys.front() : shown), false, taken });
+            anyTaken = anyTaken || taken;
         }
+        if (anyTaken)
+            note = "Greyed-out keys are taken by the host's own key commands before VibeMelo gets them. "
+                   "Use the toolbar, the menus or the right-click menu instead.";
         // two columns, split at a group heading near the middle
         std::size_t split = rows.size();
         for (std::size_t i = rows.size() / 2; i < rows.size(); ++i)
@@ -57,19 +64,25 @@ public:
             for (std::size_t i = from; i < to; ++i) h += rows[i].heading ? headingHeight : rowHeight;
             return h;
         };
-        setSize (2 * columnWidth + 3 * margin, juce::jmax (height (0, split), height (split, rows.size())) + 2 * margin);
+        setSize (2 * columnWidth + 3 * margin, juce::jmax (height (0, split), height (split, rows.size())) + 2 * margin + noteHeight());
     }
 
     void paint (juce::Graphics& g) override
     {
         g.fillAll (theme::popup);
-        int x = margin, y = margin;
+        if (note.isNotEmpty())
+        {
+            g.setColour (theme::textDim);
+            g.setFont (theme::font (12.5f));
+            g.drawFittedText (note, margin, margin, getWidth() - 2 * margin, noteHeight(), juce::Justification::centredLeft, 2);
+        }
+        int x = margin, y = margin + noteHeight();
         for (std::size_t i = 0; i < rows.size(); ++i)
         {
             if (i == firstColumn)
             {
                 x += columnWidth + margin;
-                y = margin;
+                y = margin + noteHeight();
             }
             const auto& row = rows[i];
             if (row.heading)
@@ -86,7 +99,7 @@ public:
                 g.setColour (theme::text);
                 g.setFont (theme::font (12.5f));
                 g.drawText (row.name, x, y, columnWidth - 110, rowHeight, juce::Justification::centredLeft, true);
-                g.setColour (theme::textDim);
+                g.setColour (row.takenByHost ? theme::textDim.withMultipliedAlpha (0.4f) : theme::textDim);
                 g.drawText (row.keys, x + columnWidth - 110, y, 110, rowHeight, juce::Justification::centredRight, false);
                 y += rowHeight;
             }
@@ -98,7 +111,9 @@ private:
     {
         juce::String name, keys;
         bool heading = false;
+        bool takenByHost = false;
     };
+    int noteHeight() const { return note.isEmpty() ? 0 : 44; }
     static juce::String nameFor (const CommandInfo& info)
     {
         auto name = info.name.upToLastOccurrenceOf ("...", false, false);
@@ -108,6 +123,8 @@ private:
     static constexpr int rowHeight = 21, headingHeight = 34, columnWidth = 300, margin = 22;
     std::vector<Row> rows;
     std::size_t firstColumn = 0;
+    bool anyTaken = false;
+    juce::String note;
 };
 } // namespace
 
