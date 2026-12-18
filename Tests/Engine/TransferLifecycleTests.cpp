@@ -156,7 +156,7 @@ VM_TEST ("transfer: a stopped block ends the take and disarms; the next playback
     engine.session().perform ("Pitch", [&] (Document& d) { d.findTrack (id)->findNote (noteId)->pitchShift = 2.0f; return RenderRanges(); });
     CHECK (settle (engine));
 
-    // play it again in the host: nothing is recorded, the edited audio is heard
+    // play it again in the host (the same audio): nothing is recorded, the edited audio is heard
     host.pos = 0;
     bool any = false;
     const auto from = (std::int64_t) std::llround ((noteStart + 0.05) * rate);
@@ -165,7 +165,7 @@ VM_TEST ("transfer: a stopped block ends the take and disarms; the next playback
     for (int k = 0; host.pos < (std::int64_t) std::llround (1.4 * rate); ++k)
     {
         const auto at = host.pos;
-        const auto out = host.block (true, 7);
+        const auto out = host.block (true, 3);
         any = any || engine.isRecording();
         if (k % 8 == 0) engine.update();
         if (at >= from && double (at + blockSize) / rate < noteEnd - 0.05)

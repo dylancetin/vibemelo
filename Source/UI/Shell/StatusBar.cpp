@@ -128,6 +128,83 @@ void StatusBar::paint (juce::Graphics& g)
     g.drawText (showingMessage ? message : hint, r, juce::Justification::centredLeft, true);
 }
 
+// ---- HostMismatchNotice ------------------------------------------------------------------------------
+
+HostMismatchNotice::HostMismatchNotice (AppContext& c) : ctx (c), close (Icon::None, juce::String::fromUTF8 ("\xc3\x97"))
+{
+    transferAgain.setText ("Transfer Again");
+    transferAgain.setFilled (true);
+    transferAgain.setTooltip ("Arms the transfer: play the moved region in the host to record it where it is now");
+    transferAgain.onClick = [this]
+    {
+        ctx.engine.setTransferArmed (true);
+        dismiss();
+    };
+    playAnyway.setText ("Play Edits Anyway");
+    playAnyway.setFilled (true);
+    playAnyway.setTooltip ("Plays the edits where they were transferred, whatever the host plays there (until the project is loaded again)");
+    playAnyway.onClick = [this]
+    {
+        ctx.engine.setHostMatchCheck (false);
+        dismiss();
+    };
+    close.setTooltip ("Hide this notice");
+    close.onClick = [this] { dismiss(); };
+    for (auto* b : { &transferAgain, &playAnyway, &close }) addAndMakeVisible (*b);
+    seen = ctx.engine.hostMismatch().serial;
+    setVisible (false);
+    if (! ctx.standalone) startTimerHz (4);
+}
+
+void HostMismatchNotice::timerCallback()
+{
+    const auto m = ctx.engine.hostMismatch();
+    if (m.serial == seen) return;
+    seen = m.serial;
+    if (! ctx.engine.isHostMatchCheckOn()) return;
+    const auto at = juce::jmax (0.0, m.atSeconds);
+    const int minutes = int (at / 60.0);
+    text = "The host plays other audio at " + juce::String (minutes) + ":" + juce::String (at - minutes * 60.0, 1).paddedLeft ('0', 4)
+           + " than was transferred (moved region?). It plays unedited there.";
+    repaint();
+    if (! isVisible())
+    {
+        setVisible (true);
+        if (onVisibilityChanged) onVisibilityChanged();
+    }
+}
+
+void HostMismatchNotice::dismiss()
+{
+    setVisible (false);
+    if (onVisibilityChanged) onVisibilityChanged();
+}
+
+void HostMismatchNotice::resized()
+{
+    auto r = getLocalBounds().reduced (6, 5);
+    close.setBounds (r.removeFromRight (r.getHeight()));
+    r.removeFromRight (4);
+    playAnyway.setBounds (r.removeFromRight (playAnyway.idealWidth (r.getHeight())));
+    r.removeFromRight (6);
+    transferAgain.setBounds (r.removeFromRight (transferAgain.idealWidth (r.getHeight())));
+}
+
+void HostMismatchNotice::paint (juce::Graphics& g)
+{
+    const auto bounds = getLocalBounds().toFloat();
+    g.setColour (theme::popup);
+    g.fillRoundedRectangle (bounds, theme::corner);
+    g.setColour (theme::warn.withAlpha (0.7f));
+    g.drawRoundedRectangle (bounds.reduced (0.5f), theme::corner, 1.0f);
+    g.fillRoundedRectangle (bounds.withWidth (4.0f), 2.0f);
+    auto r = getLocalBounds().withTrimmedLeft (14);
+    r.setRight (transferAgain.getX() - 10);
+    g.setColour (theme::text);
+    g.setFont (theme::font (12.0f));
+    g.drawFittedText (text, r, juce::Justification::centredLeft, 2, 0.9f);
+}
+
 // ---- EmptyState ------------------------------------------------------------------------------------
 
 EmptyState::EmptyState (AppContext& c) : ctx (c)

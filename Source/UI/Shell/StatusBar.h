@@ -38,6 +38,31 @@ private:
     std::uint64_t seenTransfers = 0;
 };
 
+/** Plugin: a notice over the top of the note editor when the host's audio no longer matches the transfer (the region
+    was moved or changed in the host, see Engine::hostMismatch). VibeMelo passes the host's audio through there;
+    the notice says so and offers to transfer again or to play the edits anyway. */
+class HostMismatchNotice : public juce::Component, private juce::Timer
+{
+public:
+    static constexpr int height = 34;
+
+    explicit HostMismatchNotice (AppContext&);
+    /** Called when the notice shows or hides; the owner lays it out. */
+    std::function<void()> onVisibilityChanged;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    void timerCallback() override;
+    void dismiss();
+
+    AppContext& ctx;
+    IconButton transferAgain, playAnyway, close;
+    std::uint32_t seen = 0;
+    juce::String text;
+};
+
 /** Card shown over the empty note editor: how to get audio in, or the progress of the first import. */
 class EmptyState : public juce::Component, private SessionListener
 {

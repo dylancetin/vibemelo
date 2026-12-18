@@ -9,6 +9,7 @@
 #include "TransferRecorder.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_events/juce_events.h>
+#include <array>
 #include <deque>
 #include <functional>
 
@@ -235,6 +236,25 @@ public:
     };
     TransferNotice lastTransferNotice() const noexcept { return transferNotice; }
 
+    /** Host match check. Where the plugin plays its edits instead of its input, the input should be the audio
+        that was transferred there (the host plays the same region at the same place). While the host plays,
+        the audio thread compares the two (correlation over windows of 20 ms, so host gain, region gain and
+        fades do not matter; quiet stretches count for nothing). Where they clearly differ (the region was moved,
+        replaced or muted in the host, a plugin before VibeMelo changes the audio, ...) the input passes through
+        instead, so the host's audio is heard unedited rather than old audio or silence. Each place where that
+        starts is reported here; the edits come back by themselves where the input matches again (the region
+        was moved back). Any thread. */
+    struct HostMismatch
+    {
+        std::uint32_t serial = 0; // counts the places where the input was found to differ
+        double atSeconds = 0.0;   // timeline position of the latest one
+    };
+    HostMismatch hostMismatch() const noexcept { return { mismatchSerial.load(), mismatchAt.load() }; }
+    /** Switches the host match check on (default) or off ("play the edits anyway"). Loading a project switches
+        it on again. Message thread. */
+    void setHostMatchCheck (bool on);
+    bool isHostMatchCheckOn() const noexcept { return matchCheckOn.load(); }
+
     // ---- audio (see THREADING) ---------------------------------------------------------------------------
 
     /** Before processing starts and whenever the sample rate or maximum block size changes. */
@@ -318,6 +338,10 @@ private:
     void processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap,
                        bool ownsRecorder, double nowMs, bool nonRealtime);
     void mixSegment (const MixSnapshot&, std::int64_t pos, int n, int offsetInChunk, int chunkLength) noexcept;
+    struct MatchState;
+    MatchState& matchStateFor (std::int64_t rangeStart, std::uint64_t serial) noexcept;
+    void checkHostMatch (MatchState&, const float* in0, const float* in1, const float* reference, const float* known, int n,
+                         std::int64_t pos) noexcept;
 
     // message thread
     Session theSession;
@@ -337,6 +361,8 @@ private:
     TransferNotice transferNotice;
     double lastGesturePublish = 0.0;
     std::uint64_t auditionSerial = 0;
+    std::vector<std::pair<const void*, std::int64_t>> referenceKey; // see MixSnapshot::referenceSerial
+    std::uint64_t referenceSerial = 0;
     int colourIndex = 0;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
 
@@ -392,6 +418,9 @@ private:
         thread ending a take. The audio thread never waits for it: if it is taken it skips recording a block. */
     std::atomic<int> recorderOwner { 0 };
     std::atomic<int> hostSigNum { 0 }, hostSigDen { 0 };
+    std::atomic<bool> matchCheckOn { true };
+    std::atomic<std::uint32_t> mismatchSerial { 0 };
+    std::atomic<double> mismatchAt { 0.0 };
     TransferRecorder recorder;
 
     // take state (owned with the recorder, see recorderOwner)
@@ -416,6 +445,22 @@ private:
     float coverState = 0.0f, masterCurrent = -1.0f;
     std::uint64_t auditionPlaying = 0;
     std::int64_t auditionPos = 0;
+    float lastCoverTarget = 0.0f; // cover of the last sample played (for the fade when the host stops)
+
+    /** Host match check of one coverage range (audio thread only). */
+    struct MatchState
+    {
+        std::int64_t rangeStart = -1; // key: start of the coverage range (-1 = free)
+        std::uint64_t serial = 0;     // MixSnapshot::referenceSerial it was judged against
+        std::uint64_t lastUse = 0;
+        double sxx = 0.0, syy = 0.0, sxy = 0.0;
+        double recorded = 0.0; // samples of the window where the reference was recorded
+        int count = 0;
+        int mismatchRun = 0, matchRun = 0;
+        bool mismatch = false; // the input passes through
+    };
+    std::array<MatchState, 32> matchStates {};
+    std::uint64_t matchUse = 0;
 
     JUCE_DECLARE_NON_COPYABLE (Engine)
 };

@@ -1,4 +1,5 @@
 #include "Engine.h"
+#include "Core/Analysis/Activity.h"
 #include "Core/Analysis/Analysis.h"
 #include <algorithm>
 #include <chrono>
@@ -54,6 +55,28 @@ std::vector<TimeRange> mergedRanges (std::vector<TimeRange> ranges)
     }
     return out;
 }
+
+/** ranges minus cut. */
+std::vector<TimeRange> withoutRange (const std::vector<TimeRange>& ranges, TimeRange cut)
+{
+    std::vector<TimeRange> out;
+    for (const auto& r : ranges)
+    {
+        if (r.end <= cut.start || r.start >= cut.end) { out.push_back (r); continue; }
+        if (r.start < cut.start) out.push_back ({ r.start, cut.start });
+        if (r.end > cut.end) out.push_back ({ cut.end, r.end });
+    }
+    return out;
+}
+
+// ---- host match check (see Engine::processChunk) ----
+constexpr double matchWindowSeconds = 0.02; // evidence is judged per window of covered samples
+constexpr double matchLoud = 1.0e-6;        // mean square (-60 dBFS): below this on both sides there is no evidence
+constexpr double matchSilent = 1.0e-10;     // mean square (-100 dBFS): this quiet next to a loud other side = different audio
+constexpr double matchRho = 0.8;            // correlation above this: the same audio (gain does not matter)
+constexpr double mismatchRho = 0.5;         // below this: different audio
+constexpr int mismatchWindows = 2;          // consecutive different windows before the input is passed through ...
+constexpr int matchWindows = 3;             // ... and same windows before the edits are played again
 } // namespace
 
 // ---- internal types ----------------------------------------------------------------------------
@@ -76,8 +99,20 @@ struct Engine::MixSnapshot
     };
     double sampleRate = 44100.0;
     std::vector<Entry> tracks;
-    std::vector<std::pair<std::int64_t, std::int64_t>> coverage; // sorted, merged sample ranges where material exists
+    std::vector<std::pair<std::int64_t, std::int64_t>> coverage; // sorted, merged sample ranges where the mix replaces the input
     std::int64_t endSample = 0;
+
+    // Host match check: what the host's input should be under the coverage (the transferred audio, where it was
+    // recorded), for the coverage ranges marked in coverageChecked.
+    struct Reference
+    {
+        std::shared_ptr<const AudioData> audio; // at sampleRate
+        std::int64_t offset = 0;                // timeline sample of its first frame
+    };
+    std::vector<Reference> references;
+    std::vector<std::pair<std::int64_t, std::int64_t>> recorded; // sorted, merged: their material (recorded there)
+    std::vector<std::uint8_t> coverageChecked; // per coverage range
+    std::uint64_t referenceSerial = 0;         // changes whenever references change (or the check is switched on)
 };
 
 struct Engine::Audition
@@ -120,6 +155,7 @@ struct Engine::Job
     double newOffset = 0.0; // results of the merge
     double sourceShift = 0.0;
     TimeRange replaced;     // source time in the merged audio
+    std::vector<TimeRange> replacedAudible; // the audible part of it (see audibleRanges)
 
     AnalysisResult result;
     TempoEstimate tempo;
@@ -202,7 +238,7 @@ void Engine::rebuildSnapshot()
     auto snap = std::make_unique<MixSnapshot>();
     snap->sampleRate = sr;
     const bool anySolo = anyTrackSoloed (doc);
-    std::vector<TimeRange> covered;
+    std::vector<TimeRange> covered, recorded;
     for (const auto& t : doc.tracks)
     {
         MixSnapshot::Entry e;
@@ -215,12 +251,54 @@ void Engine::rebuildSnapshot()
         e.left = g.left;
         e.right = g.right;
         snap->tracks.push_back (std::move (e));
-        if (t.pitch != nullptr)
-            for (const auto& m : state.materialOnTimeline (t)) covered.push_back (m);
+        if (t.pitch == nullptr) continue;
+
+        // The mix replaces the input where material exists, where moved notes play (also outside the material,
+        // e.g. a note moved past its end) and where audio was taken away (a moved note's old place, deleted audio).
+        // Notes in place need nothing more: their audio is material (an analysed note may reach a little past the
+        // recorded audio; covering that would cut into the host's audio next to a pass).
+        for (const auto& m : state.materialOnTimeline (t)) covered.push_back (m);
+        constexpr double pad = 0.01; // more than half the renderer's crossfade: the cover ramp lies outside it
+        for (const auto& n : t.notes)
+            if (n.start != n.srcStart + t.offset || n.end != n.srcEnd + t.offset)
+            {
+                covered.push_back ({ n.start - pad, n.end + pad });
+                covered.push_back ({ n.srcStart + t.offset - pad, n.srcEnd + t.offset + pad });
+            }
+        for (const auto& x : t.removedSource) covered.push_back ({ x.start + t.offset, x.end + t.offset });
+
+        // Transferred audio is what the host plays into the plugin there: the audio thread compares the two.
+        const auto* extra = theSession.trackExtra (t.id);
+        if (t.audio != nullptr && t.audio->sampleRate == sr && t.audio->numFrames() > 0 && extra != nullptr
+            && ! extra->material.empty() && extra->sourceFile.isEmpty())
+        {
+            snap->references.push_back ({ t.audio, (std::int64_t) std::llround (t.offset * sr) });
+            for (const auto& m : state.materialOnTimeline (t)) recorded.push_back (m);
+        }
     }
+    for (const auto& r : mergedRanges (std::move (recorded)))
+        snap->recorded.emplace_back ((std::int64_t) std::llround (r.start * sr), (std::int64_t) std::llround (r.end * sr));
     for (const auto& r : mergedRanges (std::move (covered)))
-        snap->coverage.emplace_back ((std::int64_t) std::llround (r.start * sr), (std::int64_t) std::llround (r.end * sr));
+    {
+        const auto a = (std::int64_t) std::llround (std::max (0.0, r.start) * sr), b = (std::int64_t) std::llround (r.end * sr);
+        if (b <= a) continue;
+        snap->coverage.emplace_back (a, b);
+        snap->coverageChecked.push_back (std::any_of (snap->references.begin(), snap->references.end(), [&] (const MixSnapshot::Reference& x)
+        {
+            return a < x.offset + (std::int64_t) x.audio->numFrames() && b > x.offset;
+        }) ? 1 : 0);
+    }
     snap->endSample = (std::int64_t) std::ceil (doc.endTime() * sr);
+
+    // a new serial when the audio to compare with changes: the audio thread then forgets its verdicts
+    std::vector<std::pair<const void*, std::int64_t>> key;
+    for (const auto& r : snap->references) key.emplace_back (r.audio.get(), r.offset);
+    if (key != referenceKey)
+    {
+        referenceKey = std::move (key);
+        ++referenceSerial;
+    }
+    snap->referenceSerial = referenceSerial;
 
     for (auto it = mixStates.begin(); it != mixStates.end();)
         it = doc.findTrack (it->first) == nullptr ? mixStates.erase (it) : std::next (it);
@@ -430,6 +508,10 @@ void Engine::workerRun()
             job->newOffset = newOffset;
             job->sourceShift = double (baseAt) / sr;
             job->replaced = { double (passAt) / sr, double (passAt + passFrames) / sr };
+            // Hosts go on rendering a track for a while after its last region (silence): that is no material.
+            job->replacedAudible.clear();
+            for (const auto& r : audibleRanges (*job->audio, job->replaced.start, job->replaced.end))
+                job->replacedAudible.push_back ({ r.start, r.end });
         }
 
         job->stage.store (int (JobInfo::Stage::Analysing));
@@ -680,10 +762,14 @@ void Engine::finishTransfer (const std::shared_ptr<Job>& job)
         std::sort (kept.begin(), kept.end(), [] (const Note& a, const Note& b) { return a.start < b.start; });
         track->notes = std::move (kept);
 
+        // The pass replaces the material it was recorded over; only its audible part is material (R1-11).
         auto material = j.baseMaterial;
         for (auto& m : material) { m.start += shift; m.end += shift; }
-        material.push_back (replaced);
-        s.extras[id].material = mergedRanges (std::move (material));
+        material = withoutRange (material, replaced);
+        material.insert (material.end(), j.replacedAudible.begin(), j.replacedAudible.end());
+        material = mergedRanges (std::move (material));
+        if (material.empty()) material.push_back (replaced); // (empty would mean "all of the audio")
+        s.extras[id].material = std::move (material);
         return RenderRanges().addTrack (id);
     });
     if (performed)
@@ -1057,6 +1143,16 @@ void Engine::auditionRange (TrackId trackId, double startSeconds, double endSeco
 
 void Engine::stopAudition() { epoch.retire (audition.exchange (nullptr)); }
 
+void Engine::setHostMatchCheck (bool on)
+{
+    if (matchCheckOn.exchange (on) == on) return;
+    if (on)
+    {
+        ++referenceSerial; // verdicts from before were made without the check: start afresh
+        rebuildSnapshot();
+    }
+}
+
 void Engine::setTransferArmed (bool armed)
 {
     armSerial.fetch_add (1); // a take that is still going on no longer disarms (or re-arms) by itself
@@ -1070,10 +1166,12 @@ void Engine::prepare (double newRate, int maxBlockSize)
     if (! (newRate > 0.0)) return;
     const double position = positionSeconds.load();
     scratchSize = std::max (64, maxBlockSize);
-    scratch.calloc (std::size_t (scratchSize) * 5);
+    scratch.calloc (std::size_t (scratchSize) * 7);
+    matchStates = {};
     playPos = (std::int64_t) std::llround (position * newRate);
     wasActive = false;
     coverState = 0.0f;
+    lastCoverTarget = 0.0f;
     masterCurrent = -1.0f;
     lastHostIdlePos = std::numeric_limits<std::int64_t>::min();
     if (audioRate.exchange (newRate) != newRate || snapshot.load() == nullptr || renderer.sampleRate() != newRate)
@@ -1181,6 +1279,88 @@ void Engine::mixSegment (const MixSnapshot& snap, std::int64_t pos, int n, int o
     }
 }
 
+Engine::MatchState& Engine::matchStateFor (std::int64_t rangeStart, std::uint64_t serial) noexcept
+{
+    ++matchUse;
+    MatchState* oldest = &matchStates[0];
+    for (auto& m : matchStates)
+    {
+        if (m.rangeStart == rangeStart)
+        {
+            if (m.serial != serial) m = MatchState { rangeStart, serial }; // other audio to compare with: judge afresh
+            m.lastUse = matchUse;
+            return m;
+        }
+        if (m.lastUse < oldest->lastUse) oldest = &m;
+    }
+    *oldest = MatchState { rangeStart, serial, matchUse };
+    return *oldest;
+}
+
+void Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, const float* reference, const float* known, int n,
+                             std::int64_t pos) noexcept
+{
+    const double sr = audioRate.load (std::memory_order_relaxed);
+    const int window = std::max (256, int (std::lround (matchWindowSeconds * sr)));
+    for (int i = 0; i < n;)
+    {
+        const int count = std::min (n - i, window - m.count);
+        double sxx = 0.0, syy = 0.0, sxy = 0.0, recorded = 0.0;
+        for (int k = i; k < i + count; ++k)
+        {
+            recorded += known[k];
+            const double x = in1 != nullptr ? 0.5 * (double (in0[k]) + double (in1[k])) : double (in0[k]);
+            const double y = reference[k];
+            sxx += x * x;
+            syy += y * y;
+            sxy += x * y;
+        }
+        m.sxx += sxx;
+        m.syy += syy;
+        m.sxy += sxy;
+        m.recorded += recorded;
+        m.count += count;
+        i += count;
+        if (m.count < window) break;
+
+        // judge the window
+        const double ex = m.sxx / m.count, ey = m.syy / m.count;
+        int evidence = 0; // 1 same audio, -1 different, 0 too quiet to tell
+        bool decisive = false;
+        if (std::max (ex, ey) > matchLoud)
+        {
+            if (ex < matchSilent)
+                evidence = -1, decisive = true; // the transferred sound is gone (region moved away, muted, cut)
+            else if (ey < matchSilent)
+                // Silence was recorded here and the host plays sound: other audio. Where nothing was recorded (a gap
+                // between passes, a note moved past the take) the host's audio is unknown: no evidence.
+                evidence = m.recorded >= 0.5 * m.count ? -1 : 0;
+            else
+            {
+                const double rho = m.sxy / std::sqrt (m.sxx * m.syy);
+                evidence = rho > matchRho ? 1 : (rho < mismatchRho ? -1 : 0);
+            }
+        }
+        if (evidence < 0)
+        {
+            m.matchRun = 0;
+            if (++m.mismatchRun >= (decisive ? 1 : mismatchWindows) && ! m.mismatch)
+            {
+                m.mismatch = true;
+                mismatchAt.store (double (pos + i) / sr - double (window) / sr, std::memory_order_relaxed);
+                mismatchSerial.fetch_add (1, std::memory_order_release);
+            }
+        }
+        else if (evidence > 0)
+        {
+            m.mismatchRun = 0;
+            if (++m.matchRun >= matchWindows) m.mismatch = false;
+        }
+        m.sxx = m.syy = m.sxy = m.recorded = 0.0;
+        m.count = 0;
+    }
+}
+
 void Engine::processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap,
                            bool ownsRecorder, double nowMs, bool nonRealtime)
 {
@@ -1189,6 +1369,8 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     float* cover = mixR + scratchSize; // 1 where the mix replaces the input (plugin), per sample
     float* audL = cover + scratchSize;
     float* audR = audL + scratchSize;
+    float* reference = audR + scratchSize; // host match check: what the input should be ...
+    float* known = reference + scratchSize; // ... 1 where that was recorded
     std::fill_n (mixL, n, 0.0f);
     std::fill_n (mixR, n, 0.0f);
     std::fill_n (cover, n, 0.0f);
@@ -1267,6 +1449,9 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     const bool local = ! hostPlaying && playing.load (std::memory_order_relaxed);
     const bool active = hostPlaying || local;
     const int fade = std::min (n, 256);
+    // the host plays what was transferred? (not while recording: the input is heard then anyway)
+    const bool checking = hostPlaying && ! armed && snap != nullptr && ! snap->references.empty()
+                          && matchCheckOn.load (std::memory_order_relaxed);
     if (active && snap != nullptr)
     {
         const auto cycleFrom = (std::int64_t) std::llround (cycleStart.load (std::memory_order_relaxed) * sr);
@@ -1286,14 +1471,42 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
             else if (local) segment = std::min (segment, snap->endSample - playPos);
             mixSegment (*snap, playPos, int (segment), done, n);
 
-            // which of these samples lie inside material
+            // which of these samples lie inside the coverage (cover was cleared above)
+            const std::int64_t segmentEnd = playPos + segment;
+            if (checking)
+            {
+                std::fill_n (reference, segment, 0.0f);
+                std::fill_n (known, segment, 0.0f);
+                for (const auto& r : snap->recorded)
+                    if (r.first < segmentEnd && r.second > playPos)
+                        std::fill (known + (std::max (playPos, r.first) - playPos), known + (std::min (segmentEnd, r.second) - playPos), 1.0f);
+                for (const auto& r : snap->references)
+                {
+                    const auto frames = (std::int64_t) r.audio->numFrames();
+                    const auto a = std::max (playPos, r.offset), b = std::min (segmentEnd, r.offset + frames);
+                    const auto& channels = r.audio->channels;
+                    const float scale = 1.0f / float (channels.size());
+                    for (const auto& ch : channels)
+                        for (auto p = a; p < b; ++p) reference[p - playPos] += ch[std::size_t (p - r.offset)] * scale;
+                }
+            }
             auto it = std::partition_point (snap->coverage.begin(), snap->coverage.end(),
                                             [this] (const std::pair<std::int64_t, std::int64_t>& r) { return r.second <= playPos; });
-            for (int i = 0; i < int (segment); ++i)
+            for (std::int64_t p = playPos; it != snap->coverage.end() && it->first < segmentEnd; ++it)
             {
-                const std::int64_t p = playPos + i;
-                while (it != snap->coverage.end() && it->second <= p) ++it;
-                cover[done + i] = (it != snap->coverage.end() && it->first <= p) ? 1.0f : 0.0f;
+                const auto a = std::max (p, it->first), b = std::min (segmentEnd, it->second);
+                if (b <= a) continue;
+                float value = 1.0f;
+                if (checking && snap->coverageChecked[std::size_t (it - snap->coverage.begin())] != 0)
+                {
+                    // judged before these samples are played: a verdict reached inside the block counts for all of it
+                    auto& m = matchStateFor (it->first, snap->referenceSerial);
+                    const int at = int (a - playPos);
+                    checkHostMatch (m, out0 + done + at, out1 != nullptr ? out1 + done + at : nullptr, reference + at, known + at, int (b - a), a);
+                    if (m.mismatch) value = 0.0f;
+                }
+                std::fill_n (cover + done + (a - playPos), b - a, value);
+                p = b;
             }
             playPos += segment;
             done += int (segment);
@@ -1322,7 +1535,7 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
             const float g = 1.0f - float (i + 1) / float (fade);
             mixL[i] *= g;
             mixR[i] *= g;
-            cover[i] = host != nullptr ? g : 0.0f;
+            cover[i] = host != nullptr ? g * lastCoverTarget : 0.0f;
         }
     }
     wasActive = active;
@@ -1383,6 +1596,7 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
             master += masterStep;
         }
         coverState = c;
+        if (active) lastCoverTarget = passThrough ? 0.0f : cover[n - 1];
     }
     else
     {
@@ -1462,6 +1676,7 @@ void Engine::applyProject (ProjectData project)
     // A pass recorded for the old project (still being recorded, or waiting in the recorder's queue) must not
     // be merged into the new one.
     setTransferArmed (false);
+    setHostMatchCheck (true);
     discardPassesUpTo = recorder.lastPassId();
     assembly.reset();
     stop();

@@ -88,7 +88,7 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
 {
     Shell (VibeMeloEditor& e, VibeMeloProcessor& p)
         : editor (e), ctx (p.engine(), p.isStandalone() && ! standaloneBridge().previewHostUi), layout (restoreState (ctx)), actions (ctx, e), menuModel (ctx, actions), topBar (ctx, actions, layout),
-          toolBar (ctx, actions, layout), trackList (ctx, actions), noteEditor (ctx), inspector (ctx), statusBar (ctx), emptyState (ctx),
+          toolBar (ctx, actions, layout), trackList (ctx, actions), noteEditor (ctx), inspector (ctx), statusBar (ctx), mismatchNotice (ctx), emptyState (ctx),
           tooltips (&e, 650)
     {
         actions.registerCommands();
@@ -116,6 +116,8 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
             editor.addAndMakeVisible (*c);
         editor.addChildComponent (emptyState);
         emptyState.onVisibilityMayHaveChanged = [this] { updateEmptyState(); };
+        editor.addChildComponent (mismatchNotice);
+        mismatchNotice.onVisibilityChanged = [this] { layoutMismatchNotice(); };
 
         trackListSplitter.onDragStart = [this] { dragStartWidth = layout.trackListWidth; };
         trackListSplitter.onDrag = [this] (int delta) { setPanelWidth (layout.trackListWidth, dragStartWidth + delta, true); };
@@ -191,6 +193,13 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
         emptyState.setVisible (show);
     }
 
+    void layoutMismatchNotice()
+    {
+        const auto area = noteEditor.getBounds();
+        mismatchNotice.setBounds (area.getX() + 12, area.getY() + 8, juce::jmax (0, area.getWidth() - 24), HostMismatchNotice::height);
+        mismatchNotice.toFront (false);
+    }
+
     void menusChanged()
     {
         if (usesNativeMenuBar (ctx.standalone)) menuModel.menuItemsChanged();
@@ -234,6 +243,7 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
         }
         noteEditor.setBounds (r);
         updateEmptyState();
+        layoutMismatchNotice();
     }
 
     // ---- listeners
@@ -278,6 +288,7 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
     NoteEditorPanel noteEditor;
     InspectorPanel inspector;
     StatusBar statusBar;
+    HostMismatchNotice mismatchNotice;
     EmptyState emptyState;
     Splitter trackListSplitter, inspectorSplitter;
     juce::TooltipWindow tooltips;
