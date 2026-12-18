@@ -381,15 +381,17 @@ void NoteEditorPanel::timerCallback()
     lastPosition = position;
 
     // follow: turn the page when the playhead leaves the view. While stopped the playhead only moves when it is
-    // located (Go to Start / End, the host's cursor): bring it into view then too, so the cursor is never lost
-    // off-screen. Not on the first tick, which would override the view a reopened editor restores.
+    // located (Go to Start / End, the host's cursor): bring it into view then too, but only when it is really
+    // off-screen, so the cursor is never lost. Never while a mouse button is down (a click or scrub in the ruler
+    // must not move the view under the mouse), and not on the first tick, which would override the view a reopened
+    // editor restores. The stopped case ignores "follow playhead", which is about playback.
     auto& v = ctx.view;
     const bool running = ctx.engine.isRunning();
-    const bool follow = running ? v.followPlayhead && ! juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown() : ! firstTick;
+    const bool follow = ! juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown() && (running ? v.followPlayhead : ! firstTick);
     if (follow && ! canvas->isDragging() && canvas->getWidth() > 0)
     {
         const double x = v.xForTime (position), w = canvas->getWidth();
-        if (x < 0.0 || x > w * 0.94)
+        if (x < 0.0 || x >= (running ? w * 0.94 : w))
         {
             v.viewStart = position - w * 0.08 / v.pixelsPerSecond;
             constrainView (ctx, w, canvas->getHeight());
