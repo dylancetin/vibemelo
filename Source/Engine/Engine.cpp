@@ -901,6 +901,12 @@ bool Engine::isProjectSourceFile (const juce::File& file) const
     return false;
 }
 
+bool Engine::commitPendingMasterGainDb()
+{
+    const float db = masterDb.load();
+    return db != theSession.state().masterGainDb && commitMasterGainDb (db);
+}
+
 bool Engine::commitMasterGainDb (float db)
 {
     masterDb.store (db);

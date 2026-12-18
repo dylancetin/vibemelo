@@ -611,6 +611,19 @@ VM_TEST ("the master level is an undo step and is saved with the project")
     engine.setMasterGainDb (-20.0f);
     CHECK (! engine.commitMasterGainDb (-7.5f));
     CHECK (engine.masterGainDb() == -7.5f);
+    // a deferred change (wheel) is committed before an undo, so the undo reverts it and nothing re-applies it later
+    CHECK (! engine.commitPendingMasterGainDb());
+    engine.setMasterGainDb (-9.0f);
+    engine.setMasterGainDb (-10.0f);
+    CHECK (engine.commitPendingMasterGainDb());
+    CHECK (engine.session().undoName() == "Change Master Level");
+    CHECK (engine.session().undo());
+    CHECK (engine.masterGainDb() == -7.5f);
+    CHECK (! engine.commitPendingMasterGainDb()); // the late commit finds nothing to do and the redo stays
+    CHECK (engine.session().canRedo());
+    CHECK (engine.session().redo());
+    CHECK (engine.masterGainDb() == -10.0f);
+    CHECK (engine.session().undo());
 
     juce::MemoryBlock state;
     engine.saveState (state);

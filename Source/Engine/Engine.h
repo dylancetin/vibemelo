@@ -160,6 +160,10 @@ public:
     /** Sets the master level as one undo step "Change Master Level" (none if the document already has this
         level). Returns true if a step was recorded. Message thread. */
     bool commitMasterGainDb (float db);
+    /** Records the level set with setMasterGainDb() that is not an undo step yet (a UI that defers its commit, e.g.
+        while the mouse wheel moves). Call it before an undo / redo so that the undo applies to this change and a late
+        commit cannot overwrite what was undone. Returns true if a step was recorded. Message thread. */
+    bool commitPendingMasterGainDb();
     /** The level playing now (while a drag is in progress, the dragged value). */
     float masterGainDb() const noexcept { return masterDb.load(); }
     /** The source audio file of a track of the project (an imported file), e.g. to refuse exporting over it. */

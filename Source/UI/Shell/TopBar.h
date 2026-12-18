@@ -26,14 +26,30 @@ class MasterSection : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     explicit MasterSection (AppContext&);
+    ~MasterSection() override;
     /** Called from the top bar's timer. */
     void tick();
     void paint (juce::Graphics&) override;
     void resized() override;
+    /** From the top bar: when the document's level changes (undo, redo, another project) a deferred commit is dropped. */
+    void documentChanged (const DocumentChange&);
 
 private:
+    /** JUCE wraps every wheel notch in drag start / end notifications; this tells them apart from a mouse drag. */
+    struct LevelSlider : juce::Slider
+    {
+        void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+        {
+            const juce::ScopedValueSetter<bool> scope (inWheel, true);
+            juce::Slider::mouseWheelMove (e, w);
+        }
+        bool inWheel = false;
+    };
+
+    void commit();
+
     AppContext& ctx;
-    juce::Slider slider;
+    LevelSlider slider;
     bool dragging = false, commitPending = false;
     juce::uint32 lastChangeMs = 0;
     juce::Rectangle<int> iconArea, meterArea;
@@ -87,7 +103,11 @@ public:
 private:
     void timerCallback() override;
     void changeListenerCallback (juce::ChangeBroadcaster*) override { refresh(); }
-    void documentChanged (const DocumentChange&) override { refresh(); }
+    void documentChanged (const DocumentChange& change) override
+    {
+        master.documentChanged (change);
+        refresh();
+    }
     void selectionChanged() override { refresh(); }
     void activeTrackChanged() override { refresh(); }
     void undoStateChanged() override { refresh(); }

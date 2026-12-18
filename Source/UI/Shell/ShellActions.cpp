@@ -577,8 +577,10 @@ void ShellActions::registerCommands()
     cmd.set (C::ExportAudio, [this] { showExportDialog (ctx, nullptr); }, [this, tracks] { return tracks() && ! ctx.engine.isExporting(); });
 
     // ---- edit
-    cmd.set (C::Undo, [&session] { session.undo(); }, [&session] { return session.canUndo(); });
-    cmd.set (C::Redo, [&session] { session.redo(); }, [&session] { return session.canRedo(); });
+    // A master level change the top bar has not committed yet (the wheel is still settling) becomes its undo step
+    // first: Undo then reverts it, and the late commit cannot overwrite what was undone.
+    cmd.set (C::Undo, [this, &session] { ctx.engine.commitPendingMasterGainDb(); session.undo(); }, [&session] { return session.canUndo(); });
+    cmd.set (C::Redo, [this, &session] { ctx.engine.commitPendingMasterGainDb(); session.redo(); }, [&session] { return session.canRedo(); });
     cmd.set (C::Cut, [this]
     {
         copySelection();
