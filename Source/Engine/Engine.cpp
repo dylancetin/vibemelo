@@ -12,6 +12,8 @@ namespace
 constexpr std::uint32_t trackColours[] = { 0xff35d0ba, 0xff60a5fa, 0xffa78bfa, 0xfff472b6, 0xfffbbf24, 0xff86efac, 0xfffb923c, 0xff94a3b8 };
 
 constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+// an offline bounce that goes on after this long without calls (wall clock) is a new bounce
+constexpr double offlineResumeSeconds = 10.0;
 
 int defaultRenderThreads()
 {
@@ -131,6 +133,9 @@ Engine::Engine (const Options& options)
     : renderer (epoch, sourceCache, options.renderThreads > 0 ? options.renderThreads : defaultRenderThreads())
 {
     pendingLocate.store (nan);
+    clock = options.clock;
+    watchdogIdleHook = options.watchdogIdleHook;
+    hosted.store (options.hosted);
     theSession.engineHook = [this] (const DocumentChange& c) { documentChanged (c); };
     rebuildSnapshot();
     published = std::make_shared<const ProjectData> (projectData());
@@ -614,7 +619,8 @@ void Engine::finishTransfer (const std::shared_ptr<Job>& job)
     }
     if (j.result.pitch == nullptr) return;
 
-    theSession.performOnState ("Transfer", [&] (ProjectState& s)
+    int replacedEdited = 0;
+    const bool performed = theSession.performOnState ("Transfer", [&] (ProjectState& s)
     {
         auto* track = s.doc.findTrack (id);
         const double shift = j.sourceShift, offset = j.newOffset;
@@ -622,12 +628,15 @@ void Engine::finishTransfer (const std::shared_ptr<Job>& job)
 
         // notes of earlier material survive with their edits, unless their audio was recorded over
         std::vector<Note> kept;
+        replacedEdited = 0;
         for (auto n : track->notes)
         {
+            const bool edited = n.isEdited (track->offset);
             n.srcStart += shift;
             n.srcEnd += shift;
             for (auto& h : n.timeHandles) h.srcTime += shift;
             if (n.srcEnd <= replaced.start || n.srcStart >= replaced.end) kept.push_back (std::move (n));
+            else if (edited) ++replacedEdited;
         }
         track->audio = j.audio;
         track->pitch = j.result.pitch;
@@ -675,6 +684,11 @@ void Engine::finishTransfer (const std::shared_ptr<Job>& job)
         s.extras[id].material = mergedRanges (std::move (material));
         return RenderRanges().addTrack (id);
     });
+    if (performed)
+    {
+        ++transferNotice.serial;
+        transferNotice.replacedEditedNotes = replacedEdited;
+    }
 }
 
 // ---- transfer recording (message thread side) ----------------------------------------------------
@@ -685,6 +699,11 @@ void Engine::collectRecordedPasses()
     TransferRecorder::Event e;
     while (recorder.pop (e))
     {
+        if (e.passId <= discardPassesUpTo)
+        {
+            recorder.recycle (e.chunk); // recorded before a project was loaded: it belongs to the old project
+            continue;
+        }
         if (e.chunk != nullptr && e.numFrames > 0)
         {
             if (assembly != nullptr
@@ -791,6 +810,7 @@ void Engine::update()
 {
     epoch.collect();
     applySampleRate();
+    checkHostWatchdog();
     collectRecordedPasses();
     handleJobEvents();
     followHostTempo();
@@ -830,12 +850,83 @@ void Engine::update()
         theSession.notify ([] (SessionListener& l) { l.exportProgressChanged(); });
     }
 
-    if (publishedStale && ! theSession.isGestureActive())
+    // During a gesture the state is published a few times a second only (copying it at every mouse move would
+    // be wasteful), but it is published: a host may save at any moment, and a drag whose mouse-up never
+    // arrives must not keep its edits out of the saved state.
+    const double nowMs = now();
+    if (publishedStale && (! theSession.isGestureActive() || nowMs - lastGesturePublish >= 250.0))
     {
+        if (theSession.isGestureActive()) lastGesturePublish = nowMs;
         auto data = std::make_shared<const ProjectData> (projectData());
         const std::lock_guard<std::mutex> lock (publishedMutex);
         published = std::move (data);
         publishedStale = false;
+    }
+}
+
+// ---- host watchdog -----------------------------------------------------------------------------------
+
+double Engine::hostTimeoutMs() const noexcept
+{
+    // several blocks, and never less than half a second: hosts call irregularly (out-of-process hosting,
+    // offline bounces waiting for other plugins, large buffers)
+    return std::max (500.0, 8.0 * lastBlockMs.load (std::memory_order_relaxed));
+}
+
+bool Engine::isHostProcessing() const noexcept
+{
+    return recorderOwner.load() == 1 || now() - lastProcessMs.load() < hostTimeoutMs();
+}
+
+void Engine::checkHostWatchdog()
+{
+    const auto callsBefore = processCalls.load();
+    if (! hosted.load() || isHostProcessing()) return;
+    if (watchdogIdleHook) watchdogIdleHook();
+
+    // The host has stopped calling process(). Hosts may do this without ever sending a block with the
+    // transport stopped (Logic stops processing an effect when no region is under the playhead), so whatever
+    // waits for such a block is finished here.
+    const bool takeToEnd = recordingNow.load() || takeActive.load(); // armed but idle: nothing to end
+    int expected = 0;
+    if (takeToEnd && ! recorderOwner.compare_exchange_strong (expected, 2, std::memory_order_acquire))
+        return; // process() has just been called again: it takes care of the take itself
+    if (processCalls.load() != callsBefore)
+    {
+        // the host called again after the idle check (e.g. its first call after a gap, at the next region):
+        // it is not idle, and the take goes on
+        if (takeToEnd) recorderOwner.store (0, std::memory_order_release);
+        return;
+    }
+    if (playing.exchange (false)) playRefusals.fetch_add (1);
+    hostPlayingNow.store (false);
+    if (! takeToEnd) return;
+    endTake (true);
+    recorderOwner.store (0, std::memory_order_release);
+}
+
+void Engine::endTake (bool hostMayStillPlay)
+{
+    // the caller owns the recorder (recorderOwner)
+    recorder.endPass();
+    recordingNow.store (false, std::memory_order_relaxed);
+    if (! hostMayStillPlay) take.resumable = false;
+    if (! take.active) return;
+    take.active = false;
+    takeActive.store (false, std::memory_order_relaxed);
+    if (armSerial.load() != take.serial) return; // armed or disarmed again meanwhile: the user decides
+    transferArmed.store (false);
+    take.resumable = hostMayStillPlay;
+    take.resumeSerial = take.serial;
+}
+
+void Engine::takeRecorderBlocking() noexcept
+{
+    for (;;)
+    {
+        int expected = 0;
+        if (recorderOwner.compare_exchange_weak (expected, 2, std::memory_order_acquire)) return;
+        std::this_thread::yield();
     }
 }
 
@@ -858,6 +949,11 @@ void Engine::notifyTransport()
 
 void Engine::play()
 {
+    if (hosted.load() && ! isHostProcessing())
+    {
+        playRefusals.fetch_add (1); // nothing would advance the transport: say so instead of freezing
+        return;
+    }
     if (! hostPlayingNow.load()) playing.store (true);
 }
 
@@ -922,7 +1018,11 @@ void Engine::auditionRange (TrackId trackId, double startSeconds, double endSeco
 
 void Engine::stopAudition() { epoch.retire (audition.exchange (nullptr)); }
 
-void Engine::setTransferArmed (bool armed) { transferArmed.store (armed); }
+void Engine::setTransferArmed (bool armed)
+{
+    armSerial.fetch_add (1); // a take that is still going on no longer disarms (or re-arms) by itself
+    transferArmed.store (armed);
+}
 
 // ---- audio thread ------------------------------------------------------------------------------
 
@@ -946,15 +1046,35 @@ void Engine::prepare (double newRate, int maxBlockSize)
 
 void Engine::release()
 {
-    recorder.endPass(); // processing is stopped while this is called
-    recordingNow.store (false);
+    takeRecorderBlocking(); // processing is stopped while this is called; only the watchdog may hold it briefly
+    // Hosts also release and prepare again during playback (VST3 deactivate/activate, AU Cleanup/Initialize
+    // on a block size change): if the next block is where that playback has got to, the take goes on.
+    endTake (true);
+    recorderOwner.store (0, std::memory_order_release);
 }
 
 void Engine::process (juce::AudioBuffer<float>& buffer, const HostTransport* host, bool nonRealtime)
 {
+    // The recorder and the take belong to this call, unless another thread is just ending a take (then this
+    // block is not recorded; it never waits).
+    processCalls.fetch_add (1);
+    int expectedOwner = 0;
+    const bool ownsRecorder = recorderOwner.compare_exchange_strong (expectedOwner, 1, std::memory_order_acquire);
+    struct Done
+    {
+        Engine& e;
+        bool owns;
+        ~Done()
+        {
+            e.lastProcessMs.store (e.now());
+            if (owns) e.recorderOwner.store (0, std::memory_order_release);
+        }
+    } done { *this, ownsRecorder };
+    const double nowMs = now();
+
     const int numChannels = buffer.getNumChannels(), total = buffer.getNumSamples();
     const bool hostPlaying = host != nullptr && host->playing;
-    hosted.store (host != nullptr, std::memory_order_relaxed);
+    if (host != nullptr) hosted.store (true, std::memory_order_relaxed); // a block without a playhead does not un-host
     hostPlayingNow.store (hostPlaying, std::memory_order_relaxed);
     if (host != nullptr)
     {
@@ -972,6 +1092,7 @@ void Engine::process (juce::AudioBuffer<float>& buffer, const HostTransport* hos
         return;
     }
     const double sr = audioRate.load (std::memory_order_relaxed);
+    lastBlockMs.store (1000.0 * double (total) / sr, std::memory_order_relaxed);
     const std::int64_t hostPos = host == nullptr ? 0
                                  : host->hasTimeSamples ? host->timeSamples : (std::int64_t) std::llround (host->timeSeconds * sr);
 
@@ -994,7 +1115,8 @@ void Engine::process (juce::AudioBuffer<float>& buffer, const HostTransport* hos
     for (int offset = 0; offset < total;)
     {
         const int n = std::min (total - offset, scratchSize);
-        processChunk (out0 + offset, out1 != nullptr ? out1 + offset : nullptr, n, host, hostPos + (hostPlaying ? offset : 0), snap);
+        processChunk (out0 + offset, out1 != nullptr ? out1 + offset : nullptr, n, host, hostPos + (hostPlaying ? offset : 0), snap,
+                      ownsRecorder, nowMs, nonRealtime);
         offset += n;
     }
 }
@@ -1020,7 +1142,8 @@ void Engine::mixSegment (const MixSnapshot& snap, std::int64_t pos, int n, int o
     }
 }
 
-void Engine::processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap)
+void Engine::processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap,
+                           bool ownsRecorder, double nowMs, bool nonRealtime)
 {
     float* mixL = scratch.get();
     float* mixR = mixL + scratchSize;
@@ -1054,15 +1177,52 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     if (! std::isnan (locateTo) && ! hostPlaying) playPos = std::max<std::int64_t> (0, (std::int64_t) std::llround (locateTo * sr));
 
     // ---- transfer recording ----
-    const bool armed = transferArmed.load (std::memory_order_relaxed);
-    if (hostPlaying && armed)
+    bool armed = transferArmed.load (std::memory_order_relaxed);
+    if (ownsRecorder)
     {
-        const float* input[2] = { out0, out1 != nullptr ? out1 : out0 };
-        recorder.record (input, out1 != nullptr ? 2 : 1, n, playPos, sr);
+        if (hostPlaying)
+        {
+            if (! armed && take.resumable)
+            {
+                // The watchdog ended the take while the host was silent. If this block is where playback that
+                // went on all along would be now, the host never stopped (it skipped this track for a while,
+                // e.g. between two regions): the take goes on. Anything else is a new playback.
+                bool continues = playPos >= take.lastEnd;
+                const double elapsed = std::max (0.0, nowMs - take.lastWallMs) * 0.001;
+                if (nonRealtime && take.lastNonRealtime)
+                    // an offline bounce runs at any speed: going forward is most of what can be checked, but
+                    // a later bounce (seconds later, with no stopped block between) is a new one
+                    continues = continues && elapsed <= offlineResumeSeconds;
+                else
+                {
+                    const double predicted = double (take.lastEnd) + elapsed * sr;
+                    continues = continues && std::abs (double (playPos) - predicted) <= (0.5 + 0.02 * elapsed) * sr;
+                }
+                take.resumable = false;
+                if (continues && armSerial.load() == take.resumeSerial)
+                {
+                    transferArmed.store (true);
+                    armed = true;
+                }
+            }
+            if (armed)
+            {
+                const float* input[2] = { out0, out1 != nullptr ? out1 : out0 };
+                recorder.record (input, out1 != nullptr ? 2 : 1, n, playPos, sr);
+                take.active = true;
+                takeActive.store (true, std::memory_order_relaxed);
+                take.serial = armSerial.load();
+                take.lastEnd = playPos + n;
+                take.lastWallMs = nowMs;
+                take.lastNonRealtime = nonRealtime;
+            }
+            else
+                recorder.endPass();
+        }
+        else
+            endTake (false); // the host stopped: the take is over
+        recordingNow.store (recorder.isRecording(), std::memory_order_relaxed);
     }
-    else
-        recorder.endPass();
-    recordingNow.store (recorder.isRecording(), std::memory_order_relaxed);
 
     // ---- mix ----
     const bool local = ! hostPlaying && playing.load (std::memory_order_relaxed);
@@ -1260,6 +1420,10 @@ void Engine::applyProject (ProjectData project)
 {
     cancelAllJobs();
     analysisCancelled.clear();
+    // A pass recorded for the old project (still being recorded, or waiting in the recorder's queue) must not
+    // be merged into the new one.
+    setTransferArmed (false);
+    discardPassesUpTo = recorder.lastPassId();
     assembly.reset();
     stop();
     stopAudition();

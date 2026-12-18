@@ -2,9 +2,11 @@
 
 namespace
 {
-vm::Engine::Options engineOptions()
+vm::Engine::Options engineOptions (juce::AudioProcessor::WrapperType wrapper)
 {
     vm::Engine::Options options;
+    // a plugin knows it is hosted before the host first calls processBlock (see vm::Engine::play)
+    options.hosted = wrapper != juce::AudioProcessor::wrapperType_Standalone && wrapper != juce::AudioProcessor::wrapperType_Undefined;
     // The engine's update timer needs a message loop. Plugins and the standalone always have one; tools that
     // create a processor without one call engine().update() themselves.
     options.autoUpdate = juce::MessageManager::getInstanceWithoutCreating() != nullptr;
@@ -15,7 +17,7 @@ vm::Engine::Options engineOptions()
 VibeMeloProcessor::VibeMeloProcessor()
     : AudioProcessor (BusesProperties().withInput ("Input", juce::AudioChannelSet::stereo(), true)
                                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      theEngine (engineOptions())
+      theEngine (engineOptions (wrapperType))
 {
 }
 

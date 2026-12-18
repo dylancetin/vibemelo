@@ -327,7 +327,10 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
     host.stop (start1 + blockSize); // a pass of one block is too short to be meant ...
     CHECK (settle (engine));
     CHECK (engine.document().tracks.empty()); // ... and is dropped
+    CHECK (! engine.isTransferArmed());       // the take is over all the same
+    engine.setTransferArmed (true);
     CHECK (playPass (start1, 11, true) == 0.0);   // while recording the input is heard
+    CHECK (! engine.isTransferArmed());
     CHECK (! engine.isRecording());
     CHECK (pumpUntil (engine, [&] { return engine.isAnalysing(); }, 2000));
     CHECK (settle (engine));
@@ -359,6 +362,7 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
 
     // pass 2 at 3.0 s extends the same track; the gap stays empty
     const std::int64_t start2 = 3 * 44100;
+    engine.setTransferArmed (true);
     playPass (start2, 12, true);
     CHECK (settle (engine));
     CHECK (engine.document().tracks.size() == 1);
@@ -373,6 +377,7 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
 
     // pass 3 at 0.5 s: starts before the track and overlaps pass 1, which it replaces there
     const std::int64_t start3 = 22050;
+    engine.setTransferArmed (true);
     playPass (start3, 13, true);
     CHECK (settle (engine));
     CHECK_NEAR (track().offset, 0.5, 1e-12);
