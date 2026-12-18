@@ -47,7 +47,8 @@ struct RenderRequest
       - A note's crossfade with a neighbour that plays other audio is centred on its edge, except where the
         note's source has no audio beyond that edge (the start or end of the source or of a material range):
         there it lies wholly inside the note, so that the note fades in (out) from silence instead of
-        starting at half its level with a step.
+        starting at half its level with a step. The neighbour then fades inside itself as well where what it
+        would play across the edge is audio taken elsewhere or no audio.
       - Inside a stretched note the audio follows noteSrcTimeAt at the note's ends and at its time handles;
         between them transients are kept at original speed and the rest takes up the difference.
 */

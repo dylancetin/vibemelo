@@ -816,3 +816,109 @@ VM_TEST ("unedited notes at the edges of the source and of material ranges are u
         CHECK (maxDiff (shifted, src) == 0.0);
     }
 }
+
+VM_TEST ("a note placed next to audio that was moved away does not bring it back")
+{
+    // two passes: a note A recorded without its attack and release (hot at both ends), and a phrase B at 1.2-2.6 s
+    const auto make = []
+    {
+        auto f = hotEdges();
+        const double lenA = f.notes[0].srcEnd;
+        Scene sc;
+        sc.dur = 2.8;
+        sc.parts = { voiced (1.2, 2.6, 60.0) };
+        const auto b = renderScene (sc);
+        auto& y = f.audio->channels[0];
+        y.resize (b.size(), 0.0f);
+        for (std::size_t i = 0; i < y.size(); ++i) y[i] += b[i];
+        sc.parts.insert (sc.parts.begin(), voiced (0.0, lenA, 57.0));
+        *f.pitch = trackOf (sc, y);
+        f.prepare();
+        f.material = { { 0.0, lenA }, { 1.15, 2.8 } };
+        return f;
+    };
+    const auto split = [] (Fixture& f, double t)
+    {
+        const auto whole = f.render (t - 0.03, t + 0.03)[0];
+        auto joined = f.render (t - 0.03, t + 0.001)[0];
+        const auto b = f.render (t + 0.001, t + 0.03)[0];
+        joined.insert (joined.end(), b.begin(), b.end());
+        return maxDiff (joined, whole);
+    };
+    const auto at = [] (double t) { return (std::size_t) std::llround (t * fs); };
+
+    // B is split at 1.6 s; its second half is moved away, and A (muted, to hear only what leaks) is moved
+    // to start where that half was. Before A starts, B's first half must not play into the moved-away audio.
+    {
+        auto f = make();
+        const double lenA = f.notes[0].srcEnd;
+        const double peak = peakOf (f.src());
+        auto a = makeNote (1, 1.6, 1.6 + lenA, 57.0f);
+        a.srcStart = 0.0;
+        a.srcEnd = lenA;
+        a.muted = true;
+        auto b2 = makeNote (3, 4.0, 5.0, 60.0f);
+        b2.srcStart = 1.6;
+        b2.srcEnd = 2.6;
+        f.notes = { makeNote (2, 1.2, 1.6, 60.0f), a, b2 };
+        const auto out = f.render (0.0, 5.5)[0];
+        std::printf ("    leak after the edge %.6f, B1 ends at %.4f\n", peakOf (out, at (1.6), at (2.7)), out[at (1.6) - 1]);
+        CHECK (peakOf (out, at (1.6), at (2.7)) == 0.0);
+        CHECK (std::abs (out[at (1.6) - 1]) < 0.02 * peak);
+        CHECK (std::equal (out.begin() + (std::ptrdiff_t) at (1.2), out.begin() + (std::ptrdiff_t) at (1.59), f.src().begin() + (std::ptrdiff_t) at (1.2)));
+        CHECK (peakOf (out, at (4.1), at (4.9)) > 0.5 * peak); // the moved half plays where it was moved to
+        f.notes[1].muted = false;
+        CHECK (split (f, 1.6) == 0.0);
+    }
+
+    // the mirror: B's first half is moved away and A is moved to end where B's second half starts
+    {
+        auto f = make();
+        const double lenA = f.notes[0].srcEnd;
+        const double peak = peakOf (f.src());
+        auto a = makeNote (1, 1.6 - lenA, 1.6, 57.0f);
+        a.srcStart = 0.0;
+        a.srcEnd = lenA;
+        a.muted = true;
+        auto b1 = makeNote (2, 4.0, 4.4, 60.0f);
+        b1.srcStart = 1.2;
+        b1.srcEnd = 1.6;
+        f.notes = { a, makeNote (3, 1.6, 2.6, 60.0f), b1 };
+        const auto out = f.render (0.0, 5.0)[0];
+        std::printf ("    leak before the edge %.6f, B2 starts at %.4f\n", peakOf (out, 0, at (1.6)), out[at (1.6)]);
+        CHECK (peakOf (out, 0, at (1.6)) == 0.0);
+        CHECK (std::abs (out[at (1.6)]) < 0.02 * peak);
+        CHECK (std::equal (out.begin() + (std::ptrdiff_t) at (1.61), out.begin() + (std::ptrdiff_t) at (2.6), f.src().begin() + (std::ptrdiff_t) at (1.61)));
+        f.notes[0].muted = false;
+        CHECK (split (f, 1.6) == 0.0);
+    }
+}
+
+VM_TEST ("two notes that both have no audio beyond their shared edge fade into each other without a step")
+{
+    // note 0 ends hot at the end of the first pass; note 1 starts hot at the start of the second and is moved onto it
+    auto f = hotEdges (2);
+    const auto& src = f.src();
+    const double peak = peakOf (src), step = maxJump (src);
+    const double len = f.notes[1].srcEnd - f.notes[1].srcStart;
+    f.notes[1].start = f.notes[0].end;
+    f.notes[1].end = f.notes[0].end + len;
+    const auto out = f.render (0.0, f.notes[1].end + 0.2)[0];
+    const auto b = (std::size_t) std::llround (f.notes[0].end * fs);
+    const auto h = (std::size_t) std::llround (0.004 * fs);
+    std::printf ("    edge samples %.4f / %.4f, jump %.3f\n", out[b - 1], out[b], maxJump (out, b - 1000, b + 1000));
+    CHECK (std::abs (out[b - 1]) < 0.02 * peak);
+    CHECK (std::abs (out[b]) < 0.02 * peak);
+    CHECK (maxJump (out, b - 1000, b + 1000) < 1.2 * step);
+    CHECK (std::equal (out.begin(), out.begin() + (std::ptrdiff_t) (b - 2 * h - 1), src.begin())); // note 0 untouched before its fade
+    // chunk independence across the edge
+    for (const std::ptrdiff_t d : { -300, -1, 0, 1, 200 })
+    {
+        const double t0 = double (b - 2000) / fs, t1 = double (b + 2000) / fs, tm = double (std::ptrdiff_t (b) + d) / fs;
+        const auto whole = f.render (t0, t1)[0];
+        auto joined = f.render (t0, tm)[0];
+        const auto rest = f.render (tm, t1)[0];
+        joined.insert (joined.end(), rest.begin(), rest.end());
+        CHECK (maxDiff (joined, whole) == 0.0);
+    }
+}

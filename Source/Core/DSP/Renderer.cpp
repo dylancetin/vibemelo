@@ -342,6 +342,22 @@ namespace
             const auto& b = plan.geoms[(std::size_t) regs[after ? other : r].note];
             return std::abs (b.s0 - a.s1) < 0.01 && std::abs (b.d0 - a.d1) < 0.01;
         };
+        // Is what region q plays for `len` samples past (forward) or before its edge at b recorded audio that
+        // was not taken elsewhere? (A note continues its source at original speed beyond its ends.)
+        const auto cleanContinuation = [&] (std::size_t q, bool forward, double b, double len)
+        {
+            double s = b;
+            if (isNote (q))
+            {
+                const auto& g = plan.geoms[(std::size_t) regs[q].note];
+                s = forward ? g.s1 + (b - g.d1) : g.s0 + (b - g.d0);
+            }
+            const double a = forward ? s : s - len, e = forward ? s + len : s;
+            if (! hasAudio (a, e)) return false;
+            for (const auto& d : displaced)
+                if (d.first < e - 0.5 && d.second > a + 0.5) return false;
+            return true;
+        };
 
         const double maxH = kCrossfade * fs;
         regs.front().inA = regs.front().inB = regs.front().b0;
@@ -384,7 +400,17 @@ namespace
                 regs[r].outA = b - 2.0 * h;
                 regs[r].outB = b;
             }
-            if (insideNext != insidePrev)
+            // Only one side fades inside: the other shares that fade and plays its own continuation across the
+            // edge for 2h. Unless that continuation is audio taken elsewhere or no audio, the other side fades
+            // inside itself too, so that neither leaks.
+            if (insideNext != insidePrev && ! cleanContinuation (insideNext ? r : r + 1, insideNext, b, 2.0 * h))
+            {
+                regs[r + 1].inA = b;
+                regs[r + 1].inB = b + 2.0 * h;
+                regs[r].outA = b - 2.0 * h;
+                regs[r].outB = b;
+            }
+            else if (insideNext != insidePrev)
             {
                 const double a = insideNext ? b : b - 2.0 * h;
                 regs[r].outA = regs[r + 1].inA = a;
