@@ -63,11 +63,59 @@ MasterSection::MasterSection (AppContext& c) : ctx (c)
     slider.setTextValueSuffix (" dB");
     slider.setWantsKeyboardFocus (false);
     slider.setMouseClickGrabsKeyboardFocus (false);
+    // A click must not change the level (it used to jump to where it landed, e.g. -60 dB): only a drag moves
+    // it, relative to where it was.
+    slider.setSliderSnapsToMousePosition (false);
     slider.setValue (ctx.engine.masterGainDb(), juce::dontSendNotification);
-    slider.onValueChange = [this] { ctx.engine.setMasterGainDb (float (slider.getValue())); };
-    slider.setTooltip ("Master level. Double-click to reset to 0 dB.");
+    // While dragging the level follows at once; the whole drag (or a double-click reset) becomes one undo step
+    // when it ends. JUCE reports every wheel notch as a drag of its own, so wheel changes are committed in tick()
+    // once the wheel has rested for a moment: a wheel gesture is one undo step too.
+    slider.onDragStart = [this] { dragging = true; };
+    slider.onDragEnd = [this]
+    {
+        dragging = false;
+        if (slider.inWheel)
+        {
+            commitPending = true;
+            lastChangeMs = juce::Time::getMillisecondCounter();
+        }
+        else commit();
+    };
+    slider.onValueChange = [this]
+    {
+        ctx.engine.setMasterGainDb (float (slider.getValue()));
+        if (! dragging)
+        {
+            commitPending = true;
+            lastChangeMs = juce::Time::getMillisecondCounter();
+        }
+    };
+    slider.setTooltip ("Master level. Drag to change, double-click to reset to 0 dB.");
     addAndMakeVisible (slider);
     setTooltip ("Output level");
+}
+
+MasterSection::~MasterSection()
+{
+    // The slider may report the end of a drag while it is being destroyed (or never): commit here instead, so closing
+    // the editor during a drag or within the wheel's rest time still records the step. The engine outlives the editor.
+    slider.onDragStart = nullptr;
+    slider.onDragEnd = nullptr;
+    slider.onValueChange = nullptr;
+    if (dragging || commitPending) commit();
+}
+
+void MasterSection::commit()
+{
+    dragging = false;
+    commitPending = false;
+    ctx.engine.commitPendingMasterGainDb(); // the level playing now; nothing if it is already the document's
+}
+
+void MasterSection::documentChanged (const DocumentChange& change)
+{
+    // Committing the slider's value later would re-apply what was undone (and clear the redo stack).
+    if (change.masterLevelChanged || change.kind == DocumentChange::Kind::Reset) commitPending = false;
 }
 
 void MasterSection::resized()
@@ -81,7 +129,8 @@ void MasterSection::resized()
 
 void MasterSection::tick()
 {
-    if (! slider.isMouseButtonDown() && std::abs (slider.getValue() - double (ctx.engine.masterGainDb())) > 0.05)
+    if (commitPending && ! dragging && juce::Time::getMillisecondCounter() - lastChangeMs > 400) commit();
+    if (! dragging && ! commitPending && ! slider.isMouseButtonDown() && std::abs (slider.getValue() - double (ctx.engine.masterGainDb())) > 0.05)
         slider.setValue (ctx.engine.masterGainDb(), juce::dontSendNotification);
 
     const auto levels = ctx.engine.outputLevels (true);

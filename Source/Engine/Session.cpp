@@ -52,7 +52,7 @@ DocumentChange Session::describe (const ProjectState& before, const ProjectState
     if (kind == DocumentChange::Kind::Reset)
     {
         for (const auto& t : b.tracks) c.ranges.push_back ({ t.id, 0.0, std::numeric_limits<double>::max() });
-        c.trackListChanged = c.trackPropertiesChanged = c.contextChanged = true;
+        c.trackListChanged = c.trackPropertiesChanged = c.contextChanged = c.masterLevelChanged = true;
         return c;
     }
     c.ranges = diffForRender (a, b).ranges;
@@ -71,6 +71,7 @@ DocumentChange Session::describe (const ProjectState& before, const ProjectState
     }
     if (before.extras != after.extras) c.trackPropertiesChanged = true;
     c.contextChanged = ! contextEqual (a, b);
+    c.masterLevelChanged = before.masterGainDb != after.masterGainDb;
     return c;
 }
 
