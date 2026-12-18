@@ -112,8 +112,11 @@ public:
                 const auto scale = argument.fromFirstOccurrenceOf ("=", false, false).getFloatValue();
                 if (scale >= 0.5f && scale <= 4.0f) juce::Desktop::getInstance().setGlobalScaleFactor (scale);
             }
-            else if (argument == "--host-ui")
+            else if (argument == "--host-ui" || argument == "--host-ui=logic")
+            {
                 vm::ui::standaloneBridge().previewHostUi = true;
+                vm::ui::standaloneBridge().previewLogicKeys = argument.endsWith ("=logic");
+            }
         }
 
         juce::PropertiesFile::Options options;

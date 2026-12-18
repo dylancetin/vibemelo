@@ -1,4 +1,5 @@
 #include "CommandInfo.h"
+#include <atomic>
 
 namespace vm::ui
 {
@@ -12,6 +13,12 @@ constexpr int shift = ModifierKeys::shiftModifier;
 constexpr int alt = ModifierKeys::altModifier;
 
 KeyPress key (int code, int mods = 0) { return KeyPress (code, ModifierKeys (mods), 0); }
+
+/** The four real modifiers only. */
+int realModifiers (const KeyPress& k)
+{
+    return k.getModifiers().getRawFlags() & (ModifierKeys::shiftModifier | ModifierKeys::ctrlModifier | ModifierKeys::altModifier | ModifierKeys::commandModifier);
+}
 
 std::vector<CommandInfo> buildTable()
 {
@@ -204,11 +211,7 @@ juce::String describeKey (const KeyPress& k)
     return s + name;
 }
 
-juce::String shortcutText (Command c)
-{
-    const auto& info = commandInfo (c);
-    return info.keys.empty() ? juce::String() : describeKey (info.keys.front());
-}
+juce::String shortcutText (Command c) { return describeKey (displayedKey (c)); }
 
 juce::String commandTooltip (Command c)
 {
@@ -220,15 +223,52 @@ juce::String commandTooltip (Command c)
 std::optional<Command> commandForKey (const KeyPress& pressed)
 {
     // Compare key code and the four real modifiers only; the text character differs between platforms.
-    const auto mods = pressed.getModifiers().getRawFlags()
-                      & (ModifierKeys::shiftModifier | ModifierKeys::ctrlModifier | ModifierKeys::altModifier | ModifierKeys::commandModifier);
+    const auto mods = realModifiers (pressed);
     const auto normalise = [] (int code) { return code < 256 ? int (juce::CharacterFunctions::toLowerCase (juce::juce_wchar (code))) : code; };
     const int code = normalise (pressed.getKeyCode());
 
     for (const auto& info : allCommands())
         for (const auto& k : info.keys)
-            if (normalise (k.getKeyCode()) == code && k.getModifiers().getRawFlags() == mods) return info.id;
+            if (normalise (k.getKeyCode()) == code && realModifiers (k) == mods) return info.id;
     return std::nullopt;
+}
+
+namespace
+{
+std::atomic<HostKeys> currentHostKeys { HostKeys::None };
+} // namespace
+
+void setHostKeys (HostKeys h) { currentHostKeys.store (h); }
+HostKeys hostKeys() { return currentHostKeys.load(); }
+
+bool hostTakesKey (const KeyPress& k, HostKeys host)
+{
+    if (host != HostKeys::Logic || ! k.isValid()) return false;
+    // Seen in Logic Pro (out-of-process AU): the plain number keys recall screensets (and close the plugin window),
+    // Cmd+A and Shift+Cmd+P are taken by Logic's own key commands. Delete and Cmd+Z do reach the plugin.
+    const int mods = realModifiers (k);
+    const int code = k.getKeyCode();
+    if (mods == 0 && code >= '0' && code <= '9') return true;
+    const auto is = [&] (int c, int m) { return mods == m && (code == c || code == int (juce::CharacterFunctions::toUpperCase (juce::juce_wchar (c)))); };
+    return is ('a', cmd) || is ('p', cmd | shift);
+}
+
+KeyPress displayedKey (Command c, HostKeys host)
+{
+    for (const auto& k : commandInfo (c).keys)
+        if (! hostTakesKey (k, host)) return k;
+    return {};
+}
+
+bool editorOwnsKey (const KeyPress& key, const Commands& commands)
+{
+    if (const auto command = commandForKey (key))
+        if (commands.has (*command)) return true;
+    const int code = key.getKeyCode();
+    for (const int owned : { KeyPress::deleteKey, KeyPress::backspaceKey, KeyPress::leftKey, KeyPress::rightKey, KeyPress::upKey, KeyPress::downKey,
+                             KeyPress::pageUpKey, KeyPress::pageDownKey, KeyPress::homeKey, KeyPress::endKey })
+        if (code == owned) return true;
+    return false;
 }
 
 const std::vector<Tool>& allTools()

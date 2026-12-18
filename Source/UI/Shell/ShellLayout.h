@@ -3,6 +3,7 @@
 // project and with the plugin state, and survives closing the editor window.
 #pragma once
 #include "UI/AppContext.h"
+#include "UI/Shell/EditorSize.h"
 
 namespace vm::ui
 {
@@ -10,14 +11,15 @@ struct ShellLayout
 {
     static constexpr int minTrackListWidth = 176, maxTrackListWidth = 420;
     static constexpr int minInspectorWidth = 200, maxInspectorWidth = 480;
-    static constexpr int minEditorWidth = 1040, minEditorHeight = 620;
+    static constexpr int minEditorWidth = EditorSize::minWidth, minEditorHeight = EditorSize::minHeight;
 
     bool trackListVisible = true;
     bool inspectorVisible = true;
     int trackListWidth = 224;
     int inspectorWidth = theme::sidePanelWidth;
     bool positionAsTime = false;
-    int editorWidth = 1280, editorHeight = 800;
+    int editorWidth = EditorSize::preferredWidth, editorHeight = EditorSize::preferredHeight;
+    bool editorSizeRemembered = false; // the state holds an editor size (else the editor picks one for the display)
 
     void load (const juce::ValueTree& uiState);
     void save (juce::ValueTree& uiState) const;

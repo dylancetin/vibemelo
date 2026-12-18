@@ -27,6 +27,7 @@ void put (juce::ValueTree& t, const char* name, const juce::var& value)
 void ShellLayout::load (const juce::ValueTree& ui)
 {
     const auto t = ui.getChildWithName (shellId);
+    editorSizeRemembered = t.hasProperty ("editorWidth") && t.hasProperty ("editorHeight");
     if (! t.isValid()) return;
     trackListVisible = t.getProperty ("trackListVisible", trackListVisible);
     inspectorVisible = t.getProperty ("inspectorVisible", inspectorVisible);

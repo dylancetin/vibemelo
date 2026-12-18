@@ -19,7 +19,8 @@ public:
     void openFile (const juce::File&);
     /** Asks about unsaved changes; proceed is true once the project may be closed. Asynchronous. */
     void confirmClose (std::function<void (bool proceed)>);
-    /** Performs the command bound to a key press. False if the key is not a shortcut or the command is disabled. */
+    /** Performs the command bound to a key press. True if the key belongs to the editor (see editorOwnsKey), even
+        when its command is disabled, so that it does not reach the host; false for other keys and behind a dialog. */
     bool handleShortcut (const juce::KeyPress&);
 
     void paint (juce::Graphics&) override;
@@ -37,6 +38,7 @@ public:
 private:
     struct Shell;
     std::unique_ptr<Shell> shell;
+    std::unique_ptr<juce::Component> grip; // resize corner, in a host
     bool fileDragActive = false;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VibeMeloEditor)
 };
