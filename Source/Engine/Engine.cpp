@@ -71,10 +71,14 @@ std::vector<TimeRange> withoutRange (const std::vector<TimeRange>& ranges, TimeR
 
 // ---- host match check (see Engine::processChunk) ----
 constexpr double matchWindowSeconds = 0.02; // evidence is judged per window of covered samples
-constexpr double matchLoud = 1.0e-6;        // mean square (-60 dBFS): below this on both sides there is no evidence
+constexpr double matchCellSeconds = 0.5;    // a verdict is kept per cell of the timeline
+constexpr double matchLowpassHz = 1500.0;   // both sides are low-passed (twice, one pole): above this, a sample of
+                                            // misalignment already decorrelates breaths and sibilants
+constexpr double matchLoud = 1.0e-6;        // mean square (-60 dBFS): the correlation is judged only where both sides are louder
 constexpr double matchSilent = 1.0e-10;     // mean square (-100 dBFS): this quiet next to a loud other side = different audio
-constexpr double matchRho = 0.8;            // correlation above this: the same audio (gain does not matter)
+constexpr double matchRho = 0.8;            // |correlation| above this: the same audio (gain and polarity do not matter)
 constexpr double mismatchRho = 0.5;         // below this: different audio
+constexpr double mismatchNear = 1.0;        // seconds: a mismatch this close to an acknowledged one is not reported again
 constexpr int mismatchWindows = 2;          // consecutive different windows before the input is passed through ...
 constexpr int matchWindows = 3;             // ... and same windows before the edits are played again
 } // namespace
@@ -1146,11 +1150,42 @@ void Engine::stopAudition() { epoch.retire (audition.exchange (nullptr)); }
 void Engine::setHostMatchCheck (bool on)
 {
     if (matchCheckOn.exchange (on) == on) return;
+    mismatchPending.clear();
     if (on)
     {
+        mismatchAcknowledged.clear();
         ++referenceSerial; // verdicts from before were made without the check: start afresh
         rebuildSnapshot();
     }
+}
+
+std::optional<double> Engine::pendingHostMismatch()
+{
+    const auto m = hostMismatch();
+    if (m.serial != mismatchPolled)
+    {
+        mismatchPolled = m.serial;
+        const auto near = [&] (double x) { return std::abs (x - m.atSeconds) < mismatchNear; };
+        if (matchCheckOn.load() && std::none_of (mismatchAcknowledged.begin(), mismatchAcknowledged.end(), near))
+        {
+            if (std::none_of (mismatchPending.begin(), mismatchPending.end(), near) && mismatchPending.size() < 64)
+                mismatchPending.push_back (m.atSeconds);
+            else if (! mismatchPending.empty())
+                mismatchPending.back() = m.atSeconds; // the latest is shown
+        }
+    }
+    if (! matchCheckOn.load()) mismatchPending.clear();
+    if (mismatchPending.empty()) return std::nullopt;
+    return mismatchPending.back();
+}
+
+void Engine::acknowledgeHostMismatch()
+{
+    pendingHostMismatch(); // (takes in a mismatch that is not polled yet)
+    mismatchAcknowledged.insert (mismatchAcknowledged.end(), mismatchPending.begin(), mismatchPending.end());
+    mismatchPending.clear();
+    if (mismatchAcknowledged.size() > 1024)
+        mismatchAcknowledged.erase (mismatchAcknowledged.begin(), mismatchAcknowledged.end() - 1024);
 }
 
 void Engine::setTransferArmed (bool armed)
@@ -1168,6 +1203,10 @@ void Engine::prepare (double newRate, int maxBlockSize)
     scratchSize = std::max (64, maxBlockSize);
     scratch.calloc (std::size_t (scratchSize) * 7);
     matchStates = {};
+    matchStream = {};
+    matchCellSamples = std::max<std::int64_t> (1, std::llround (matchCellSeconds * newRate));
+    matchWindow = std::max (256, int (std::lround (matchWindowSeconds * newRate)));
+    matchLowpass = 1.0 - std::exp (-2.0 * 3.141592653589793 * matchLowpassHz / newRate);
     playPos = (std::int64_t) std::llround (position * newRate);
     wasActive = false;
     coverState = 0.0f;
@@ -1279,52 +1318,69 @@ void Engine::mixSegment (const MixSnapshot& snap, std::int64_t pos, int n, int o
     }
 }
 
-Engine::MatchState& Engine::matchStateFor (std::int64_t rangeStart, std::uint64_t serial) noexcept
+Engine::MatchState& Engine::matchStateFor (std::int64_t cell, std::uint64_t serial, std::int64_t pos) noexcept
 {
     ++matchUse;
+    // Playing on into a cell: the latest evidence counts (a verdict kept from an earlier playback may be out of
+    // date, e.g. the region was moved since). A playback that starts in the cell starts with its verdict.
+    const bool continuous = matchStream.nextPos == pos && matchStream.serial == serial;
     MatchState* oldest = &matchStates[0];
     for (auto& m : matchStates)
     {
-        if (m.rangeStart == rangeStart)
+        if (m.cell == cell)
         {
-            if (m.serial != serial) m = MatchState { rangeStart, serial }; // other audio to compare with: judge afresh
+            if (m.serial != serial) m = MatchState { cell, serial }; // other audio to compare with: judge afresh
+            if (continuous) m.mismatch = matchStream.mismatch;
             m.lastUse = matchUse;
             return m;
         }
         if (m.lastUse < oldest->lastUse) oldest = &m;
     }
-    *oldest = MatchState { rangeStart, serial, matchUse };
+    *oldest = MatchState { cell, serial, matchUse, continuous && matchStream.mismatch };
     return *oldest;
 }
 
 void Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, const float* reference, const float* known, int n,
                              std::int64_t pos) noexcept
 {
+    auto& s = matchStream;
+    if (s.nextPos != pos || s.serial != m.serial)
+    {
+        s = MatchStream {};
+        s.serial = m.serial;
+    }
+    s.nextPos = pos + n;
     const double sr = audioRate.load (std::memory_order_relaxed);
-    const int window = std::max (256, int (std::lround (matchWindowSeconds * sr)));
+    const int window = matchWindow;
+    const double c = matchLowpass;
     for (int i = 0; i < n;)
     {
-        const int count = std::min (n - i, window - m.count);
+        const int count = std::min (n - i, window - s.count);
         double sxx = 0.0, syy = 0.0, sxy = 0.0, recorded = 0.0;
+        double x1 = s.x1, x2 = s.x2, y1 = s.y1, y2 = s.y2;
         for (int k = i; k < i + count; ++k)
         {
             recorded += known[k];
             const double x = in1 != nullptr ? 0.5 * (double (in0[k]) + double (in1[k])) : double (in0[k]);
-            const double y = reference[k];
-            sxx += x * x;
-            syy += y * y;
-            sxy += x * y;
+            x1 += c * (x - x1);
+            x2 += c * (x1 - x2);
+            y1 += c * (double (reference[k]) - y1);
+            y2 += c * (y1 - y2);
+            sxx += x2 * x2;
+            syy += y2 * y2;
+            sxy += x2 * y2;
         }
-        m.sxx += sxx;
-        m.syy += syy;
-        m.sxy += sxy;
-        m.recorded += recorded;
-        m.count += count;
+        s.x1 = x1, s.x2 = x2, s.y1 = y1, s.y2 = y2;
+        s.sxx += sxx;
+        s.syy += syy;
+        s.sxy += sxy;
+        s.recorded += recorded;
+        s.count += count;
         i += count;
-        if (m.count < window) break;
+        if (s.count < window) break;
 
         // judge the window
-        const double ex = m.sxx / m.count, ey = m.syy / m.count;
+        const double ex = s.sxx / s.count, ey = s.syy / s.count;
         int evidence = 0; // 1 same audio, -1 different, 0 too quiet to tell
         bool decisive = false;
         if (std::max (ex, ey) > matchLoud)
@@ -1334,17 +1390,19 @@ void Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             else if (ey < matchSilent)
                 // Silence was recorded here and the host plays sound: other audio. Where nothing was recorded (a gap
                 // between passes, a note moved past the take) the host's audio is unknown: no evidence.
-                evidence = m.recorded >= 0.5 * m.count ? -1 : 0;
-            else
+                evidence = s.recorded >= 0.5 * s.count ? -1 : 0;
+            else if (std::min (ex, ey) > matchLoud)
             {
-                const double rho = m.sxy / std::sqrt (m.sxx * m.syy);
+                // Only where both are loud: quiet room tone next to a little noise or reverb on one side says nothing.
+                // A polarity flip (a plugin before VibeMelo, a flipped region) is the same audio.
+                const double rho = std::abs (s.sxy) / std::sqrt (s.sxx * s.syy);
                 evidence = rho > matchRho ? 1 : (rho < mismatchRho ? -1 : 0);
             }
         }
         if (evidence < 0)
         {
-            m.matchRun = 0;
-            if (++m.mismatchRun >= (decisive ? 1 : mismatchWindows) && ! m.mismatch)
+            s.matchRun = 0;
+            if (++s.mismatchRun >= (decisive ? 1 : mismatchWindows) && ! m.mismatch)
             {
                 m.mismatch = true;
                 mismatchAt.store (double (pos + i) / sr - double (window) / sr, std::memory_order_relaxed);
@@ -1353,12 +1411,13 @@ void Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
         }
         else if (evidence > 0)
         {
-            m.mismatchRun = 0;
-            if (++m.matchRun >= matchWindows) m.mismatch = false;
+            s.mismatchRun = 0;
+            if (++s.matchRun >= matchWindows) m.mismatch = false;
         }
-        m.sxx = m.syy = m.sxy = m.recorded = 0.0;
-        m.count = 0;
+        s.sxx = s.syy = s.sxy = s.recorded = 0.0;
+        s.count = 0;
     }
+    s.mismatch = m.mismatch;
 }
 
 void Engine::processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap,
@@ -1496,16 +1555,23 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
             {
                 const auto a = std::max (p, it->first), b = std::min (segmentEnd, it->second);
                 if (b <= a) continue;
-                float value = 1.0f;
                 if (checking && snap->coverageChecked[std::size_t (it - snap->coverage.begin())] != 0)
                 {
-                    // judged before these samples are played: a verdict reached inside the block counts for all of it
-                    auto& m = matchStateFor (it->first, snap->referenceSerial);
-                    const int at = int (a - playPos);
-                    checkHostMatch (m, out0 + done + at, out1 != nullptr ? out1 + done + at : nullptr, reference + at, known + at, int (b - a), a);
-                    if (m.mismatch) value = 0.0f;
+                    // Judged before these samples are played: a verdict reached inside the block counts for all of
+                    // it (within one cell).
+                    for (auto q = a; q < b;)
+                    {
+                        const auto cell = q / matchCellSamples;
+                        const auto e = std::min (b, (cell + 1) * matchCellSamples);
+                        auto& m = matchStateFor (cell, snap->referenceSerial, q);
+                        const int at = int (q - playPos);
+                        checkHostMatch (m, out0 + done + at, out1 != nullptr ? out1 + done + at : nullptr, reference + at, known + at, int (e - q), q);
+                        std::fill_n (cover + done + at, e - q, m.mismatch ? 0.0f : 1.0f);
+                        q = e;
+                    }
                 }
-                std::fill_n (cover + done + (a - playPos), b - a, value);
+                else
+                    std::fill_n (cover + done + (a - playPos), b - a, 1.0f);
                 p = b;
             }
             playPos += segment;
@@ -1676,7 +1742,11 @@ void Engine::applyProject (ProjectData project)
     // A pass recorded for the old project (still being recorded, or waiting in the recorder's queue) must not
     // be merged into the new one.
     setTransferArmed (false);
-    setHostMatchCheck (true);
+    // the check is on again for the loaded project (the load rebuilds the snapshot)
+    matchCheckOn.store (true);
+    ++referenceSerial;
+    mismatchPending.clear();
+    mismatchAcknowledged.clear();
     discardPassesUpTo = recorder.lastPassId();
     assembly.reset();
     stop();

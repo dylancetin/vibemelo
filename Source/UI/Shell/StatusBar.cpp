@@ -151,22 +151,28 @@ HostMismatchNotice::HostMismatchNotice (AppContext& c) : ctx (c), close (Icon::N
     close.setTooltip ("Hide this notice");
     close.onClick = [this] { dismiss(); };
     for (auto* b : { &transferAgain, &playAnyway, &close }) addAndMakeVisible (*b);
-    seen = ctx.engine.hostMismatch().serial;
     setVisible (false);
-    if (! ctx.standalone) startTimerHz (4);
+    if (! ctx.standalone) startTimerHz (4); // (also shows a mismatch found while the editor was closed)
 }
 
 void HostMismatchNotice::timerCallback()
 {
-    const auto m = ctx.engine.hostMismatch();
-    if (m.serial == seen) return;
-    seen = m.serial;
-    if (! ctx.engine.isHostMatchCheckOn()) return;
-    const auto at = juce::jmax (0.0, m.atSeconds);
-    const int minutes = int (at / 60.0);
-    text = "The host plays other audio at " + juce::String (minutes) + ":" + juce::String (at - minutes * 60.0, 1).paddedLeft ('0', 4)
-           + " than was transferred (moved region?). It plays unedited there.";
-    repaint();
+    const auto pending = ctx.engine.pendingHostMismatch();
+    if (! pending.has_value())
+    {
+        if (isVisible()) hide(); // (the check was switched off)
+        return;
+    }
+    const auto tenths = (std::int64_t) std::llround (juce::jmax (0.0, *pending) * 10.0);
+    const auto minutes = tenths / 600;
+    const auto newText = "The host plays other audio at " + juce::String (minutes) + ":"
+                         + juce::String (double (tenths - minutes * 600) / 10.0, 1).paddedLeft ('0', 4)
+                         + " than was transferred (moved region?). It plays unedited there.";
+    if (newText != text)
+    {
+        text = newText;
+        repaint();
+    }
     if (! isVisible())
     {
         setVisible (true);
@@ -175,6 +181,12 @@ void HostMismatchNotice::timerCallback()
 }
 
 void HostMismatchNotice::dismiss()
+{
+    ctx.engine.acknowledgeHostMismatch();
+    hide();
+}
+
+void HostMismatchNotice::hide()
 {
     setVisible (false);
     if (onVisibilityChanged) onVisibilityChanged();

@@ -3,7 +3,6 @@
 #include "EngineTestKit.h"
 #include "Plugin/PluginProcessor.h"
 #include <atomic>
-#include <functional>
 #include <cstdlib>
 #include <new>
 
@@ -81,18 +80,12 @@ struct Host
 
     std::vector<std::vector<float>> block (bool playing, std::int64_t pos, int tag)
     {
-        return block (playing, pos, [tag] (std::int64_t) { return tag; });
-    }
-    /** The same with the signal's tag chosen per timeline sample. */
-    std::vector<std::vector<float>> block (bool playing, std::int64_t pos, const std::function<int (std::int64_t)>& tagAt)
-    {
         head.info.setIsPlaying (playing);
         head.info.setTimeInSamples (pos);
         head.info.setTimeInSeconds (double (pos) / rate);
         std::vector<std::vector<float>> in (2, std::vector<float> (blockSize));
         for (int i = 0; i < blockSize; ++i)
         {
-            const int tag = tagAt (pos + i);
             in[0][std::size_t (i)] = signalAt (tag, pos + i);
             in[1][std::size_t (i)] = 0.5f * signalAt (tag, pos + i);
         }
@@ -410,16 +403,11 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
     }
 
     // not armed: the host hears the edited audio where material exists and its input elsewhere. The host plays
-    // what was transferred where it was transferred (other audio there would pass through, see RegionSyncTests).
+    // other audio than was transferred (14), so that the output shows exactly where the input is replaced; that
+    // needs the match check off (with it, other audio passes through, see RegionSyncTests).
     engine.setTransferArmed (false);
+    engine.setHostMatchCheck (false);
     const std::int64_t covered[2][2] = { { start3, start1 + passLength }, { start2, start2 + passLength } };
-    const auto hostAudio = [&] (std::int64_t t)
-    {
-        if (t >= start3 && t < start3 + passLength) return 13;
-        if (t >= start1 && t < start1 + passLength) return 11;
-        if (t >= start2 && t < start2 + passLength) return 12;
-        return 14;
-    };
     const std::int64_t margin = 441; // around the borders the two are crossfaded
     double worstInside = 0.0, worstOutside = 0.0;
     int inside = 0, outside = 0;
@@ -427,7 +415,7 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
     for (int k = 0; k < 400; ++k)
     {
         const auto pos = from + k * blockSize;
-        const auto out = host.block (true, pos, hostAudio);
+        const auto out = host.block (true, pos, 14);
         const auto rendered = cached (engine, id, pos, blockSize, 0);
         for (int i = 0; i < blockSize; ++i)
         {
@@ -440,10 +428,11 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
             }
             if (nearBorder) continue;
             if (in) { worstInside = std::max (worstInside, double (std::abs (out[0][std::size_t (i)] - rendered[std::size_t (i)]))); ++inside; }
-            else { worstOutside = std::max (worstOutside, double (std::abs (out[0][std::size_t (i)] - signalAt (hostAudio (t), t)))); ++outside; }
+            else { worstOutside = std::max (worstOutside, double (std::abs (out[0][std::size_t (i)] - signalAt (14, t)))); ++outside; }
         }
     }
     host.stop (from + 400 * blockSize);
+    engine.setHostMatchCheck (true);
     CHECK (inside > 100000 && outside > 50000);
     CHECK (worstInside < 1.0e-6);
     CHECK (worstOutside < 1.0e-6);

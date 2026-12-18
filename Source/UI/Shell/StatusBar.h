@@ -55,11 +55,11 @@ public:
 
 private:
     void timerCallback() override;
-    void dismiss();
+    void dismiss(); // the user saw it: not shown again for the same place
+    void hide();
 
     AppContext& ctx;
     IconButton transferAgain, playAnyway, close;
-    std::uint32_t seen = 0;
     juce::String text;
 };
 

@@ -12,6 +12,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <optional>
 
 namespace vm
 {
@@ -238,12 +239,19 @@ public:
 
     /** Host match check. Where the plugin plays its edits instead of its input, the input should be the audio
         that was transferred there (the host plays the same region at the same place). While the host plays,
-        the audio thread compares the two (correlation over windows of 20 ms, so host gain, region gain and
-        fades do not matter; quiet stretches count for nothing). Where they clearly differ (the region was moved,
-        replaced or muted in the host, a plugin before VibeMelo changes the audio, ...) the input passes through
-        instead, so the host's audio is heard unedited rather than old audio or silence. Each place where that
-        starts is reported here; the edits come back by themselves where the input matches again (the region
-        was moved back). Any thread. */
+        the audio thread compares the two: both low-passed at 1.5 kHz (so a sample or two of misalignment, a
+        high-pass or a little noise do not matter), correlation over windows of 20 ms where both are louder
+        than -60 dBFS (so host gain, region gain, fades and polarity do not matter; quiet stretches count for
+        nothing). Where they clearly differ (the region was moved, replaced or muted in the host, ...) the input
+        passes through instead, so the host's audio is heard unedited rather than old audio or silence. The
+        verdict is kept per half second of the timeline: a playback that starts there starts with it (while
+        playing on, the latest evidence counts). Each place where that starts is reported here; the edits come
+        back by themselves where the input matches again (the region was moved back).
+        Limits: there is no check in a session at another sample rate than the transfer; overlapping transferred
+        tracks are compared as their sum; the first 20-40 ms of a moved region play the old edits (and 60 ms
+        play unedited where it matches again, e.g. at each edge between moved and unmoved parts of a comped take).
+        Processing before the plugin that shifts the phase a lot below 1.5 kHz (an all-pass, a chorus) can still
+        be judged as other audio. Any thread. */
     struct HostMismatch
     {
         std::uint32_t serial = 0; // counts the places where the input was found to differ
@@ -254,6 +262,13 @@ public:
         it on again. Message thread. */
     void setHostMatchCheck (bool on);
     bool isHostMatchCheckOn() const noexcept { return matchCheckOn.load(); }
+    /** The place (timeline seconds) of the latest mismatch the user has not acknowledged yet, if the check is
+        on: places found while no editor was open count too, places near one already acknowledged do not (the
+        same moved region found again on the next playback). Message thread. */
+    std::optional<double> pendingHostMismatch();
+    /** The user saw the notice (closed it or chose an action): its places are not reported again until a
+        project is loaded or the check is switched on again. Message thread. */
+    void acknowledgeHostMismatch();
 
     // ---- audio (see THREADING) ---------------------------------------------------------------------------
 
@@ -339,7 +354,7 @@ private:
                        bool ownsRecorder, double nowMs, bool nonRealtime);
     void mixSegment (const MixSnapshot&, std::int64_t pos, int n, int offsetInChunk, int chunkLength) noexcept;
     struct MatchState;
-    MatchState& matchStateFor (std::int64_t rangeStart, std::uint64_t serial) noexcept;
+    MatchState& matchStateFor (std::int64_t cell, std::uint64_t serial, std::int64_t pos) noexcept;
     void checkHostMatch (MatchState&, const float* in0, const float* in1, const float* reference, const float* known, int n,
                          std::int64_t pos) noexcept;
 
@@ -363,6 +378,8 @@ private:
     std::uint64_t auditionSerial = 0;
     std::vector<std::pair<const void*, std::int64_t>> referenceKey; // see MixSnapshot::referenceSerial
     std::uint64_t referenceSerial = 0;
+    std::uint32_t mismatchPolled = 0;             // mismatchSerial seen by pendingHostMismatch
+    std::vector<double> mismatchPending, mismatchAcknowledged; // places (seconds)
     int colourIndex = 0;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
 
@@ -421,6 +438,7 @@ private:
     std::atomic<bool> matchCheckOn { true };
     std::atomic<std::uint32_t> mismatchSerial { 0 };
     std::atomic<double> mismatchAt { 0.0 };
+    static_assert (std::atomic<double>::is_always_lock_free, "mismatchAt is stored on the audio thread");
     TransferRecorder recorder;
 
     // take state (owned with the recorder, see recorderOwner)
@@ -447,20 +465,33 @@ private:
     std::int64_t auditionPos = 0;
     float lastCoverTarget = 0.0f; // cover of the last sample played (for the fade when the host stops)
 
-    /** Host match check of one coverage range (audio thread only). */
+    /** Host match check: the verdict for one cell of the timeline (audio thread only). */
     struct MatchState
     {
-        std::int64_t rangeStart = -1; // key: start of the coverage range (-1 = free)
-        std::uint64_t serial = 0;     // MixSnapshot::referenceSerial it was judged against
+        std::int64_t cell = -1;   // key: timeline sample / matchCellSamples (-1 = free)
+        std::uint64_t serial = 0; // MixSnapshot::referenceSerial it was judged against
         std::uint64_t lastUse = 0;
+        bool mismatch = false;    // the input passes through
+    };
+    /** Host match check: the evidence of the samples just checked (audio thread only). Reset where the checked
+        samples are not continuous (a seek, a stretch outside the coverage). */
+    struct MatchStream
+    {
+        std::int64_t nextPos = -1;
+        std::uint64_t serial = 0;
+        double x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0; // low-pass states (input, reference)
         double sxx = 0.0, syy = 0.0, sxy = 0.0;
         double recorded = 0.0; // samples of the window where the reference was recorded
         int count = 0;
         int mismatchRun = 0, matchRun = 0;
-        bool mismatch = false; // the input passes through
+        bool mismatch = false; // verdict of the samples just checked
     };
-    std::array<MatchState, 32> matchStates {};
+    std::array<MatchState, 256> matchStates {};
+    MatchStream matchStream;
     std::uint64_t matchUse = 0;
+    std::int64_t matchCellSamples = 22050;
+    int matchWindow = 882;
+    double matchLowpass = 0.2; // one-pole coefficient
 
     JUCE_DECLARE_NON_COPYABLE (Engine)
 };
