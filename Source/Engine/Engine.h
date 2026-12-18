@@ -294,10 +294,20 @@ public:
     // ---- project (message thread unless noted) -----------------------------------------------------------
 
     /** The whole project as one blob (see ProjectFile.h). Any thread: off the message thread it uses the copy
-        of the state that update() last published. */
+        of the state published at the last document change (during a gesture, at most 250 ms old). A state
+        given to loadState() that the message thread has not applied yet is what is saved, on any thread. */
     void saveState (juce::MemoryBlock& dest);
-    /** Replaces the project by a saved one. Off the message thread the load is deferred to the message thread. */
+    /** Replaces the project by a saved one. Off the message thread the load is deferred to the message thread
+        (saveState() returns the loaded state at once). Loading never counts as a change for the host (see
+        setHostStateChangedCallback). */
     juce::Result loadState (const void* data, std::size_t size);
+
+    /** Plugin: called (message thread, from update()) when the state the host would save has changed, so the
+        host can mark its project as modified and autosave it (R1b-05). Debounced: not during a drag (unless it
+        rests for a second, in case its mouse-up never comes), at most about once a second while changes keep
+        coming, and never for a loaded project (loadState, loadProject, newProject) or for the host tempo that
+        the engine follows. Asking for the state (saveState) never triggers it. Message thread. */
+    void setHostStateChangedCallback (std::function<void()> fn) { hostStateChanged = std::move (fn); }
 
     /** Saves to a .vibemelo file and makes it the project file; clears the dirty flag. */
     juce::Result saveProject (const juce::File&);
@@ -346,6 +356,8 @@ private:
     void collectRecordedPasses();
     void submitPass (PassAssembly&);
     void followHostTempo();
+    void notifyHostStateChanged (double nowMs);
+    void publishState();
     void checkHostWatchdog();
     double hostTimeoutMs() const noexcept;
     double now() const noexcept { return clock != nullptr ? clock() : juce::Time::getMillisecondCounterHiRes(); }
@@ -379,6 +391,11 @@ private:
     std::uint64_t discardPassesUpTo = 0; // passes with these ids were recorded before a project load
     TransferNotice transferNotice;
     double lastGesturePublish = 0.0;
+    // host "state changed" notifications (see setHostStateChangedCallback)
+    std::function<void()> hostStateChanged;
+    std::uint64_t stateRevision = 0, notifiedRevision = 0; // counts document changes the host should hear of
+    double lastStateChangeMs = 0.0, lastHostNotifyMs = -1.0e300;
+    bool followingHostTempo = false; // a change that only follows the host is not news for it
     std::uint64_t auditionSerial = 0;
     std::vector<std::pair<const void*, std::int64_t>> referenceKey; // see MixSnapshot::referenceSerial
     std::uint64_t referenceSerial = 0;
@@ -407,6 +424,7 @@ private:
     std::mutex publishedMutex;
     std::shared_ptr<const ProjectData> published;
     bool publishedStale = true;
+    std::shared_ptr<ProjectData> pendingLoad; // given to loadState off the message thread, not applied yet
 
     // export
     std::thread exportThread;
