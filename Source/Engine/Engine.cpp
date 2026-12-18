@@ -12,6 +12,8 @@ namespace
 constexpr std::uint32_t trackColours[] = { 0xff35d0ba, 0xff60a5fa, 0xffa78bfa, 0xfff472b6, 0xfffbbf24, 0xff86efac, 0xfffb923c, 0xff94a3b8 };
 
 constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+// an offline bounce that goes on after this long without calls (wall clock) is a new bounce
+constexpr double offlineResumeSeconds = 10.0;
 
 int defaultRenderThreads()
 {
@@ -132,6 +134,7 @@ Engine::Engine (const Options& options)
 {
     pendingLocate.store (nan);
     clock = options.clock;
+    watchdogIdleHook = options.watchdogIdleHook;
     hosted.store (options.hosted);
     theSession.engineHook = [this] (const DocumentChange& c) { documentChanged (c); };
     rebuildSnapshot();
@@ -877,17 +880,27 @@ bool Engine::isHostProcessing() const noexcept
 
 void Engine::checkHostWatchdog()
 {
+    const auto callsBefore = processCalls.load();
     if (! hosted.load() || isHostProcessing()) return;
+    if (watchdogIdleHook) watchdogIdleHook();
 
     // The host has stopped calling process(). Hosts may do this without ever sending a block with the
     // transport stopped (Logic stops processing an effect when no region is under the playhead), so whatever
     // waits for such a block is finished here.
+    const bool takeToEnd = recordingNow.load() || takeActive.load(); // armed but idle: nothing to end
+    int expected = 0;
+    if (takeToEnd && ! recorderOwner.compare_exchange_strong (expected, 2, std::memory_order_acquire))
+        return; // process() has just been called again: it takes care of the take itself
+    if (processCalls.load() != callsBefore)
+    {
+        // the host called again after the idle check (e.g. its first call after a gap, at the next region):
+        // it is not idle, and the take goes on
+        if (takeToEnd) recorderOwner.store (0, std::memory_order_release);
+        return;
+    }
     if (playing.exchange (false)) playRefusals.fetch_add (1);
     hostPlayingNow.store (false);
-    if (! recordingNow.load() && ! transferArmed.load()) return; // nothing to end (a take needs the transfer armed)
-    int expected = 0;
-    if (! recorderOwner.compare_exchange_strong (expected, 2, std::memory_order_acquire))
-        return; // process() has just been called again: it takes care of the take itself
+    if (! takeToEnd) return;
     endTake (true);
     recorderOwner.store (0, std::memory_order_release);
 }
@@ -900,6 +913,7 @@ void Engine::endTake (bool hostMayStillPlay)
     if (! hostMayStillPlay) take.resumable = false;
     if (! take.active) return;
     take.active = false;
+    takeActive.store (false, std::memory_order_relaxed);
     if (armSerial.load() != take.serial) return; // armed or disarmed again meanwhile: the user decides
     transferArmed.store (false);
     take.resumable = hostMayStillPlay;
@@ -1033,7 +1047,9 @@ void Engine::prepare (double newRate, int maxBlockSize)
 void Engine::release()
 {
     takeRecorderBlocking(); // processing is stopped while this is called; only the watchdog may hold it briefly
-    endTake (false);
+    // Hosts also release and prepare again during playback (VST3 deactivate/activate, AU Cleanup/Initialize
+    // on a block size change): if the next block is where that playback has got to, the take goes on.
+    endTake (true);
     recorderOwner.store (0, std::memory_order_release);
 }
 
@@ -1041,6 +1057,7 @@ void Engine::process (juce::AudioBuffer<float>& buffer, const HostTransport* hos
 {
     // The recorder and the take belong to this call, unless another thread is just ending a take (then this
     // block is not recorded; it never waits).
+    processCalls.fetch_add (1);
     int expectedOwner = 0;
     const bool ownsRecorder = recorderOwner.compare_exchange_strong (expectedOwner, 1, std::memory_order_acquire);
     struct Done
@@ -1057,7 +1074,7 @@ void Engine::process (juce::AudioBuffer<float>& buffer, const HostTransport* hos
 
     const int numChannels = buffer.getNumChannels(), total = buffer.getNumSamples();
     const bool hostPlaying = host != nullptr && host->playing;
-    hosted.store (host != nullptr, std::memory_order_relaxed);
+    if (host != nullptr) hosted.store (true, std::memory_order_relaxed); // a block without a playhead does not un-host
     hostPlayingNow.store (hostPlaying, std::memory_order_relaxed);
     if (host != nullptr)
     {
@@ -1171,11 +1188,13 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
                 // went on all along would be now, the host never stopped (it skipped this track for a while,
                 // e.g. between two regions): the take goes on. Anything else is a new playback.
                 bool continues = playPos >= take.lastEnd;
+                const double elapsed = std::max (0.0, nowMs - take.lastWallMs) * 0.001;
                 if (nonRealtime && take.lastNonRealtime)
-                    ; // an offline bounce runs at any speed: going forward is all that can be checked
+                    // an offline bounce runs at any speed: going forward is most of what can be checked, but
+                    // a later bounce (seconds later, with no stopped block between) is a new one
+                    continues = continues && elapsed <= offlineResumeSeconds;
                 else
                 {
-                    const double elapsed = std::max (0.0, nowMs - take.lastWallMs) * 0.001;
                     const double predicted = double (take.lastEnd) + elapsed * sr;
                     continues = continues && std::abs (double (playPos) - predicted) <= (0.5 + 0.02 * elapsed) * sr;
                 }
@@ -1191,6 +1210,7 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
                 const float* input[2] = { out0, out1 != nullptr ? out1 : out0 };
                 recorder.record (input, out1 != nullptr ? 2 : 1, n, playPos, sr);
                 take.active = true;
+                takeActive.store (true, std::memory_order_relaxed);
                 take.serial = armSerial.load();
                 take.lastEnd = playPos + n;
                 take.lastWallMs = nowMs;

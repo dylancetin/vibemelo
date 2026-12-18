@@ -4,6 +4,8 @@
 // stopped, and passes vs. saving and loading the state.
 #include "EngineTestKit.h"
 #include <atomic>
+#include <functional>
+#include <utility>
 #include <thread>
 
 using namespace vm;
@@ -51,7 +53,7 @@ struct SimHost
             buffer.setSample (0, i, signalAt (tag, pos + i));
             buffer.setSample (1, i, 0.5f * signalAt (tag, pos + i));
         }
-        engine.process (buffer, &h);
+        engine.process (buffer, &h, offline);
         const std::vector<float> out (buffer.getReadPointer (0), buffer.getReadPointer (0) + blockSize);
         if (playing) pos += blockSize;
         advanceClock (blockMs);
@@ -87,6 +89,7 @@ struct SimHost
     Engine& engine;
     juce::AudioBuffer<float> buffer;
     std::int64_t pos = 0;
+    bool offline = false; // an offline bounce (process()'s nonRealtime)
 };
 
 const Track* onlyTrack (const Engine& e) { return e.document().tracks.size() == 1 ? &e.document().tracks.front() : nullptr; }
@@ -231,6 +234,116 @@ VM_TEST ("transfer: a take goes on across a stretch the host skipped, e.g. up to
     CHECK (! engine.isTransferArmed());
     engine.setTransferArmed (false);
     host.pos += (std::int64_t) std::llround (1.0 * rate);
+    bool any = false;
+    host.play (0.5, 5, nullptr, &any);
+    CHECK (! any && ! engine.isTransferArmed());
+    host.stopped();
+    CHECK (settle (engine));
+}
+
+VM_TEST ("transfer: a host call that comes in while the watchdog ends the take keeps the take going")
+{
+    // the watchdog has found the host idle; just then the host's first call after a gap (the next region)
+    // comes in and returns, before the watchdog takes the recorder
+    std::function<void()> hostCallsNow;
+    auto options = hostedOptions();
+    options.watchdogIdleHook = [&] { if (hostCallsNow) std::exchange (hostCallsNow, nullptr)(); };
+    Engine engine (options);
+    SimHost host (engine);
+    engine.setTransferArmed (true);
+    host.play (1.0, 3);
+    CHECK (engine.isRecording());
+
+    // the host skips this track for 2 s; update() does not run meanwhile
+    advanceClock (2000.0);
+    host.pos += (std::int64_t) std::llround (2.0 * rate);
+    hostCallsNow = [&] { host.block (true, 4); };
+    engine.update();
+    CHECK (! hostCallsNow); // the call came in at that moment
+    CHECK (engine.isRecording() && engine.isTransferArmed() && engine.isHostPlaying());
+    CHECK (engine.localPlayRefusals() == 0);
+    bool all = true;
+    host.play (0.5, 4, &all);
+    CHECK (all && engine.isTransferArmed());
+    host.stopped();
+    CHECK (! engine.isTransferArmed());
+    CHECK (settle (engine));
+    const auto* t = onlyTrack (engine);
+    CHECK (t != nullptr && engine.session().undoName() == "Transfer");
+    if (t == nullptr) return;
+    CHECK (t->audio != nullptr && std::int64_t (t->audio->numFrames()) == host.pos);
+}
+
+VM_TEST ("transfer: release() and prepare() during playback keep the take going, a new playback does not")
+{
+    Engine engine (hostedOptions());
+    SimHost host (engine);
+    engine.setTransferArmed (true);
+    host.play (1.0, 3);
+
+    // the host deactivates and activates the plugin (e.g. a block size change) and goes on playing
+    engine.release();
+    CHECK (! engine.isRecording() && ! engine.isTransferArmed());
+    engine.prepare (rate, 2 * blockSize);
+    bool all = true;
+    host.play (1.0, 3, &all);
+    CHECK (all && engine.isTransferArmed());
+
+    // released at the end of a playback: the next playback (from the start) is not recorded
+    engine.release();
+    engine.prepare (rate, blockSize);
+    CHECK (! engine.isTransferArmed());
+    host.silence (100.0);
+    const auto end = host.pos;
+    host.pos = 0;
+    bool any = false;
+    host.play (0.5, 5, nullptr, &any);
+    CHECK (! any && ! engine.isTransferArmed());
+    host.stopped();
+    CHECK (settle (engine));
+    const auto* t = onlyTrack (engine);
+    CHECK (t != nullptr && t->audio != nullptr && std::int64_t (t->audio->numFrames()) == end);
+}
+
+VM_TEST ("transfer: after a gap the take goes on only where continued playback would be")
+{
+    Engine engine (hostedOptions());
+    SimHost host (engine);
+    engine.setTransferArmed (true);
+    host.play (1.0, 3);
+    host.silence (2000.0);
+    CHECK (! engine.isTransferArmed());
+
+    // forward, but 10 s on after a 2 s gap: a new playback
+    host.pos += (std::int64_t) std::llround (10.0 * rate);
+    bool any = false;
+    host.play (0.5, 4, nullptr, &any);
+    CHECK (! any && ! engine.isTransferArmed());
+    host.stopped();
+    CHECK (settle (engine));
+}
+
+VM_TEST ("transfer: an offline bounce goes on after a gap, a later bounce does not")
+{
+    Engine engine (hostedOptions());
+    SimHost host (engine);
+    host.offline = true;
+    engine.setTransferArmed (true);
+    host.play (0.5, 3);
+    host.silence (1000.0);
+    CHECK (! engine.isTransferArmed());
+
+    // offline the host runs at any speed: forward is enough
+    host.pos += (std::int64_t) std::llround (3.0 * rate);
+    bool all = true;
+    host.play (0.5, 4, &all);
+    CHECK (all && engine.isTransferArmed());
+
+    // the bounce ends without a stopped block; much later another bounce of a later range starts
+    host.silence (1000.0);
+    CHECK (! engine.isTransferArmed());
+    host.silence (15000.0);
+    host.pos += (std::int64_t) std::llround (5.0 * rate);
     bool any = false;
     host.play (0.5, 5, nullptr, &any);
     CHECK (! any && ! engine.isTransferArmed());

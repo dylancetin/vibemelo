@@ -10,6 +10,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_events/juce_events.h>
 #include <deque>
+#include <functional>
 
 namespace vm
 {
@@ -76,6 +77,9 @@ public:
         /** Milliseconds of a monotonic clock, for the host watchdog (see process()). Must be safe to call on
             the audio thread. nullptr = juce::Time::getMillisecondCounterHiRes. For tests. */
         double (*clock)() = nullptr;
+        /** Tests only: called by the host watchdog (in update()) after it has found the host idle and before it
+            ends the take, to simulate a host call that comes in at that moment. */
+        std::function<void()> watchdogIdleHook;
     };
 
     Engine();
@@ -193,7 +197,9 @@ public:
             may never come. If the host was in fact still playing and calls process() again at the position
             that continued playback would have reached (e.g. the next region of the track), the take goes on:
             the transfer re-arms itself and records that too. A new playback (any other position) does not.
-          - release() is called, or a project is loaded (loadState, loadProject, newProject).
+          - release() is called (like the watchdog: hosts also re-prepare during playback, so if the next block
+            is where that playback has got to, the take goes on), or
+          - a project is loaded (loadState, loadProject, newProject).
         Loading a project also drops passes that were recorded before it and not yet merged. Any thread. */
     void setTransferArmed (bool);
     bool isTransferArmed() const noexcept { return transferArmed.load(); }
@@ -358,6 +364,9 @@ private:
     std::atomic<std::uint64_t> armSerial { 0 };    // counts setTransferArmed calls
     std::atomic<std::uint32_t> playRefusals { 0 };
     std::atomic<double> lastProcessMs { -1.0e300 }; // clock() when process() last returned
+    std::atomic<std::uint64_t> processCalls { 0 };  // counts process() calls (at their start)
+    std::atomic<bool> takeActive { false };         // take.active, readable without owning the recorder
+    std::function<void()> watchdogIdleHook;
     std::atomic<double> lastBlockMs { 0.0 };        // duration of the last block
     double (*clock)() = nullptr;
     /** Who may use the recorder and the take state: 0 nobody, 1 the audio thread (inside process()), 2 another
