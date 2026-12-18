@@ -115,6 +115,11 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
                                                                   &inspectorSplitter })
             editor.addAndMakeVisible (*c);
         editor.addChildComponent (emptyState);
+        emptyState.isMonoInstance = [&p]
+        {
+            if (standaloneBridge().previewHostUi) return standaloneBridge().previewMonoInstance;
+            return ! p.isStandalone() && p.getMainBusNumOutputChannels() == 1;
+        };
         emptyState.onVisibilityMayHaveChanged = [this] { updateEmptyState(); };
         editor.addChildComponent (mismatchNotice);
         mismatchNotice.onVisibilityChanged = [this] { layoutMismatchNotice(); };
@@ -186,7 +191,7 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
         const bool show = emptyState.shouldShow();
         if (show)
         {
-            const int h = ctx.standalone ? 228 : 296;
+            const int h = emptyState.preferredHeight();
             emptyState.setBounds (noteEditor.getBounds().withSizeKeepingCentre (juce::jmin (460, noteEditor.getWidth() - 24),
                                                                               juce::jmin (h, noteEditor.getHeight() - 24)));
         }

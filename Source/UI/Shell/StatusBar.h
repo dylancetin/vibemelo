@@ -72,6 +72,12 @@ public:
 
     /** True while there is nothing to edit (no tracks). The editor shows the card then. */
     bool shouldShow() const;
+    /** Plugin: true if this instance processes one channel. The card then explains that in a host's dual-mono
+        mode (one instance per channel of a stereo track, as Logic offers it) each channel is transferred and
+        edited on its own. Without it the card has no such note. */
+    std::function<bool()> isMonoInstance;
+    /** The card's height for the current content. */
+    int preferredHeight() const;
     std::function<void()> onVisibilityMayHaveChanged;
     void setFileDragActive (bool active);
 
@@ -83,7 +89,9 @@ private:
     void analysisProgressChanged() override { changed(); }
     void transportChanged() override { changed(); }
     void changed();
+    bool showsMonoNote() const;
 
+    static constexpr int monoNoteHeight = 70;
     AppContext& ctx;
     IconButton action;
     bool dragActive = false;

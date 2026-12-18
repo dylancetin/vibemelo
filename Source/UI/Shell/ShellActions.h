@@ -13,6 +13,8 @@ struct StandaloneBridge
     bool previewHostUi = false;
     /** With --host-ui=logic: behave as inside Logic (shortcuts that Logic takes are not shown). */
     bool previewLogicKeys = false;
+    /** With --host-ui and --host-mono: show the editor as a one-channel instance (a mono or dual-mono insert). */
+    bool previewMonoInstance = false;
 };
 StandaloneBridge& standaloneBridge();
 
