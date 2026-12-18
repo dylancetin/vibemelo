@@ -3,6 +3,7 @@
 #include "EngineTestKit.h"
 #include "Plugin/PluginProcessor.h"
 #include <atomic>
+#include <functional>
 #include <cstdlib>
 #include <new>
 
@@ -80,12 +81,18 @@ struct Host
 
     std::vector<std::vector<float>> block (bool playing, std::int64_t pos, int tag)
     {
+        return block (playing, pos, [tag] (std::int64_t) { return tag; });
+    }
+    /** The same with the signal's tag chosen per timeline sample. */
+    std::vector<std::vector<float>> block (bool playing, std::int64_t pos, const std::function<int (std::int64_t)>& tagAt)
+    {
         head.info.setIsPlaying (playing);
         head.info.setTimeInSamples (pos);
         head.info.setTimeInSeconds (double (pos) / rate);
         std::vector<std::vector<float>> in (2, std::vector<float> (blockSize));
         for (int i = 0; i < blockSize; ++i)
         {
+            const int tag = tagAt (pos + i);
             in[0][std::size_t (i)] = signalAt (tag, pos + i);
             in[1][std::size_t (i)] = 0.5f * signalAt (tag, pos + i);
         }
@@ -402,9 +409,17 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
         if (i > 0) CHECK (n.start >= track().notes[i - 1].end - 1e-9);
     }
 
-    // not armed: the host hears the edited audio where material exists and its input elsewhere
+    // not armed: the host hears the edited audio where material exists and its input elsewhere. The host plays
+    // what was transferred where it was transferred (other audio there would pass through, see RegionSyncTests).
     engine.setTransferArmed (false);
     const std::int64_t covered[2][2] = { { start3, start1 + passLength }, { start2, start2 + passLength } };
+    const auto hostAudio = [&] (std::int64_t t)
+    {
+        if (t >= start3 && t < start3 + passLength) return 13;
+        if (t >= start1 && t < start1 + passLength) return 11;
+        if (t >= start2 && t < start2 + passLength) return 12;
+        return 14;
+    };
     const std::int64_t margin = 441; // around the borders the two are crossfaded
     double worstInside = 0.0, worstOutside = 0.0;
     int inside = 0, outside = 0;
@@ -412,7 +427,7 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
     for (int k = 0; k < 400; ++k)
     {
         const auto pos = from + k * blockSize;
-        const auto out = host.block (true, pos, 14);
+        const auto out = host.block (true, pos, hostAudio);
         const auto rendered = cached (engine, id, pos, blockSize, 0);
         for (int i = 0; i < blockSize; ++i)
         {
@@ -425,7 +440,7 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
             }
             if (nearBorder) continue;
             if (in) { worstInside = std::max (worstInside, double (std::abs (out[0][std::size_t (i)] - rendered[std::size_t (i)]))); ++inside; }
-            else { worstOutside = std::max (worstOutside, double (std::abs (out[0][std::size_t (i)] - signalAt (14, t)))); ++outside; }
+            else { worstOutside = std::max (worstOutside, double (std::abs (out[0][std::size_t (i)] - signalAt (hostAudio (t), t)))); ++outside; }
         }
     }
     host.stop (from + 400 * blockSize);
@@ -625,5 +640,25 @@ VM_TEST ("the audio path does not allocate, also while the document is edited fr
     CHECK (settle (engine));
     const auto* t = engine.document().findTrack (engine.session().activeTrackId());
     CHECK (t != nullptr && t->audio != nullptr);
+
+    // and for playback over the transfer with the host match check: the same input, then other input
+    const auto mismatches = engine.hostMismatch().serial;
+    std::vector<float> other ((std::size_t) blockSize);
+    for (int k = 1; k < 400; ++k)
+    {
+        host.head.info.setIsPlaying (true);
+        host.head.info.setTimeInSamples (std::int64_t (k) * blockSize);
+        for (int i = 0; i < blockSize; ++i) other[std::size_t (i)] = 0.3f * std::sin (0.05f * float (k * blockSize + i));
+        const auto& input = k < 200 ? in : other;
+        buffer.copyFrom (0, 0, input.data(), blockSize);
+        buffer.copyFrom (1, 0, input.data(), blockSize);
+        countAllocations = true;
+        p.processBlock (buffer, midi);
+        countAllocations = false;
+    }
+    host.head.info.setIsPlaying (false);
+    p.processBlock (buffer, midi);
+    CHECK (allocationCount.load() == 0);
+    CHECK (engine.hostMismatch().serial == mismatches + 1);
     p.releaseResources();
 }
