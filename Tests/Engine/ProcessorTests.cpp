@@ -622,3 +622,23 @@ VM_TEST ("the audio path does not allocate, also while the document is edited fr
     CHECK (t != nullptr && t->audio != nullptr);
     p.releaseResources();
 }
+
+VM_TEST ("the host's tempo is followed while the host is stopped")
+{
+    VibeMeloProcessor p;
+    auto& engine = p.engine();
+    p.prepareToPlay (rate, blockSize);
+    Host host (p);
+    host.block (false, 0, 1);
+    engine.update();
+    CHECK (engine.isHosted() && ! engine.isHostPlaying());
+    CHECK_NEAR (engine.document().tempo.tempos.front().bpm, 97.0, 1e-12);
+    // a tempo change while stopped shows with the next block, without playing
+    host.head.info.setBpm (90.0);
+    host.head.info.setTimeSignature (juce::AudioPlayHead::TimeSignature { 6, 8 });
+    host.block (false, 0, 1);
+    engine.update();
+    CHECK_NEAR (engine.document().tempo.tempos.front().bpm, 90.0, 1e-12);
+    CHECK (engine.document().tempo.signatures.front().numerator == 6 && engine.document().tempo.signatures.front().denominator == 8);
+    CHECK (! engine.session().canUndo() && ! engine.isDirty());
+}
