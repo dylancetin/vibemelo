@@ -81,6 +81,12 @@ constexpr double mismatchRho = 0.5;         // below this: different audio
 constexpr double mismatchNear = 1.0;        // seconds: a mismatch this close to an acknowledged one is not reported again
 constexpr int mismatchWindows = 2;          // consecutive different windows before the input is passed through ...
 constexpr int matchWindows = 3;             // ... and same windows before the edits are played again
+constexpr double returnRho = 0.999;         // where the input passes through, only a correlation this close (the very
+constexpr int returnWindows = 5;            // same audio) this many windows in a row brings the edits back: audio the
+                                            // host stretches (Logic's Flex) correlates well for a few windows here and
+                                            // there, e.g. a sustained vowel a period late (R3-06)
+constexpr double loudOverQuiet = 1.0e-4;    // the input 40 dB above what was recorded ...
+constexpr double loudInput = 1.0e-4;        // ... and above -40 dBFS (mean square): other audio
 constexpr double mutedRatio = 1.0e-5;       // the input this far (50 dB) below loud transferred audio: other audio
 // hand-over in recorded silence (see Engine::handOverInSilence)
 constexpr float handoverQuiet = 1.0e-5f;    // |sample| (-100 dBFS): the edits play nothing, nothing was recorded
@@ -1263,15 +1269,20 @@ void Engine::setHostMatchCheck (bool on)
 
 std::optional<Engine::MismatchPlace> Engine::pendingHostMismatchPlace()
 {
-    const auto m = hostMismatch();
-    if (m.serial != mismatchPolled)
+    const auto serial = mismatchSerial.load (std::memory_order_acquire);
+    if (serial != mismatchPolled)
     {
-        mismatchPolled = m.serial;
-        const auto near = [&] (double x) { return std::abs (x - m.atSeconds) < mismatchNear; };
-        if (matchCheckOn.load() && std::none_of (mismatchAcknowledged.begin(), mismatchAcknowledged.end(), near))
+        // the places reported since the last poll, oldest first (the log keeps the latest ones)
+        auto from = mismatchPolled;
+        if (serial - from > std::uint32_t (mismatchLog.size())) from = serial - std::uint32_t (mismatchLog.size());
+        mismatchPolled = serial;
+        for (auto k = from; k != serial; ++k)
         {
+            const auto& entry = mismatchLog[std::size_t (k % mismatchLog.size())];
+            const MismatchPlace place { entry.at.load (std::memory_order_relaxed), entry.heardAt.load (std::memory_order_relaxed) };
+            const auto near = [&] (double x) { return std::abs (x - place.atSeconds) < mismatchNear; };
+            if (! matchCheckOn.load() || std::any_of (mismatchAcknowledged.begin(), mismatchAcknowledged.end(), near)) continue;
             // the latest is shown (last): a place found again moves to the end, when full the oldest goes
-            MismatchPlace place { m.atSeconds, m.heardAtSeconds };
             const auto same = std::find_if (mismatchPending.begin(), mismatchPending.end(), [&] (const MismatchPlace& p) { return near (p.atSeconds); });
             // (the newer report says what is true now: a place reported as heard elsewhere and then found to differ
             // in place, e.g. moved back over its old place, is shown as that, with "Play Edits Anyway")
@@ -1284,7 +1295,13 @@ std::optional<Engine::MismatchPlace> Engine::pendingHostMismatchPlace()
     }
     if (! matchCheckOn.load()) mismatchPending.clear();
     if (mismatchPending.empty()) return std::nullopt;
-    return mismatchPending.back();
+    auto latest = mismatchPending.back();
+    latest.places = int (mismatchPending.size());
+    latest.firstAtSeconds = std::min_element (mismatchPending.begin(), mismatchPending.end(), [] (const MismatchPlace& a, const MismatchPlace& b)
+    {
+        return a.atSeconds < b.atSeconds;
+    })->atSeconds;
+    return latest;
 }
 
 std::optional<double> Engine::pendingHostMismatch()
@@ -1486,6 +1503,10 @@ Engine::MatchState& Engine::matchStateFor (std::int64_t cell, std::uint64_t seri
 
 void Engine::reportMismatch (double atSeconds, double heardAtSeconds) noexcept
 {
+    // every place, also when several are found between two polls (an offline bounce runs fast)
+    const auto slot = std::size_t (mismatchSerial.load (std::memory_order_relaxed) % mismatchLog.size());
+    mismatchLog[slot].at.store (atSeconds, std::memory_order_relaxed);
+    mismatchLog[slot].heardAt.store (heardAtSeconds, std::memory_order_relaxed);
     mismatchAt.store (atSeconds, std::memory_order_relaxed);
     mismatchHeardAt.store (heardAtSeconds, std::memory_order_relaxed);
     mismatchSerial.fetch_add (1, std::memory_order_release);
@@ -1552,10 +1573,12 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
                 // Signed: a moved sustained vowel correlates with the original by about cos(phase), so |rho| would
                 // call stretches of a moved region the same audio. A polarity flip therefore counts as other audio.
                 const double rho = s.sxy / std::sqrt (s.sxx * s.syy);
-                evidence = rho > matchRho ? 1 : (rho < mismatchRho ? -1 : 0);
+                evidence = rho > returnRho ? 2 : rho > matchRho ? 1 : (rho < mismatchRho ? -1 : 0);
             }
             else if (ex < ey * mutedRatio)
                 evidence = -1; // loud transferred audio, next to nothing in the host (moved away, noise before the plugin)
+            else if (ex > loudInput && ey < ex * loudOverQuiet && s.recorded >= 0.5 * s.count)
+                evidence = -1; // clear sound in the host where the transfer recorded only room tone (R3-06)
         }
         if (decisive && nonRealtime && (s.cut || (s.sameSeen && s.differentSinceSame <= 1)))
         {
@@ -1582,7 +1605,9 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             s.sameSeen = true;
             s.differentSinceSame = 0;
             s.cut = renderCut = false;
-            if (++s.matchRun >= matchWindows) m.mismatch = false;
+            // where the input passes through, only the very same audio brings the edits back (see returnRho)
+            s.matchRun = m.mismatch && evidence < 2 ? 0 : s.matchRun + 1;
+            if (s.matchRun >= (m.mismatch ? returnWindows : matchWindows)) m.mismatch = false;
         }
         s.sxx = s.syy = s.sxy = s.recorded = 0.0;
         s.count = 0;

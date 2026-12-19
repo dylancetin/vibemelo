@@ -276,9 +276,15 @@ public:
         keeps no verdict, also where that tail runs on past other transferred regions' places.
         A start at a place where the transferred audio started after digital silence is that region in place and
         is not compared (copies of a region elsewhere in the transfer are not taken for a move).
+        Where the input passes through, only the very same audio (correlation above 0.999 for 100 ms) brings the
+        edits back: audio the host stretches throughout (elastic audio switched on for the track) correlates well
+        here and there and would otherwise switch back and forth (R3-06). Clear sound in the host (above -40 dBFS)
+        where the transfer recorded only room tone 40 dB below it is other audio as well.
         Limits: there is no check in a session at another sample rate than the transfer; overlapping transferred
-        tracks are compared as their sum; the first 20-40 ms of a moved region play the old edits (and 60 ms
-        play unedited where it matches again, e.g. at each edge between moved and unmoved parts of a comped take).
+        tracks are compared as their sum; the first 20-40 ms of a moved region play the old edits (and 100 ms
+        play unedited where it matches again, e.g. at each edge between moved and unmoved parts of a comped take);
+        audio the host stretches plays the edits until it is first found to differ (where it barely differs yet,
+        near the start of the stretch).
         Processing before the plugin that shifts the phase a lot below 1.5 kHz (an all-pass, a chorus) can still
         be judged as other audio. A region cut short in the host is reported only on realtime playback; a moved
         region is found by its content only if playback reaches its start, and only without noise before the
@@ -306,10 +312,13 @@ public:
     {
         double atSeconds = 0.0;
         double heardAtSeconds = -1.0; // >= 0: the audio transferred at atSeconds plays here (a moved or copied region)
+        int places = 1;               // (pendingHostMismatchPlace) places pending in all, this one included ...
+        double firstAtSeconds = 0.0;  // ... and the earliest of them on the timeline
     };
     /** The latest mismatch the user has not acknowledged yet, if the check is on: places found while no editor was
         open count too, places near one already acknowledged do not (the same moved region found again on the next
-        playback). Message thread. */
+        playback). Every place found since the last call counts, also several found between two calls (R3-06).
+        Message thread. */
     std::optional<MismatchPlace> pendingHostMismatchPlace();
     /** pendingHostMismatchPlace()'s atSeconds. Message thread. */
     std::optional<double> pendingHostMismatch();
@@ -518,6 +527,11 @@ private:
     std::atomic<bool> matchCheckOn { true };
     std::atomic<std::uint32_t> mismatchSerial { 0 };
     std::atomic<double> mismatchAt { 0.0 }, mismatchHeardAt { -1.0 };
+    struct MismatchLogEntry
+    {
+        std::atomic<double> at { 0.0 }, heardAt { -1.0 };
+    };
+    std::array<MismatchLogEntry, 64> mismatchLog; // the latest reports, at mismatchSerial % size (written by the audio thread)
     static_assert (std::atomic<double>::is_always_lock_free, "mismatchAt is stored on the audio thread");
     TransferRecorder recorder;
 
