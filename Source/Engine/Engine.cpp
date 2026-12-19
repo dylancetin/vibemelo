@@ -95,6 +95,9 @@ constexpr double mutedRatio = 1.0e-5;       // the input this far (50 dB) below 
 // hand-over in recorded silence (see Engine::handOverInSilence)
 constexpr float handoverQuiet = 1.0e-5f;    // |sample| (-100 dBFS): the edits play nothing, nothing was recorded
 constexpr int handoverRun = 32;             // samples: that long quiet before the host's sound is let through
+constexpr float handoverLoud = 1.0e-3f;     // |sample| (-60 dBFS): the host's sound goes on clearly where the edits end
+// a playback start (the host's first call there) in digital silence (see processChunk)
+constexpr double slowStartSeconds = 0.02;   // the edits fade in from the host's silence over this long
 // moved region found by its content (see Engine::probeMovedAudio)
 constexpr double probeSilenceSeconds = 0.01; // digital silence before a start
 constexpr double denormalFloor = 1.0e-15;     // low-pass states below this are flushed to zero at each window
@@ -287,7 +290,9 @@ void Engine::notifyHostStateChanged (double nowMs)
     if (hostStateChanged) hostStateChanged();
 }
 
-/** The frames of `audio` where it starts after digital silence (in all channels), sorted. Cached per audio. */
+/** The frames of `audio` where it starts after digital silence (in all channels), sorted. Cached per audio. Before
+    its first frame counts as silence: a transfer that started with the region (played from the region's start, e.g.
+    a region at the start of the project) begins with its sound and has no silence before it (R4-03). */
 const std::vector<std::int64_t>& Engine::onsetsOf (const std::shared_ptr<const AudioData>& audio)
 {
     for (const auto& e : onsetCache)
@@ -295,7 +300,7 @@ const std::vector<std::int64_t>& Engine::onsetsOf (const std::shared_ptr<const A
     std::vector<std::int64_t> starts;
     const auto silence = std::max<std::int64_t> (1, (std::int64_t) std::llround (probeSilenceSeconds * audio->sampleRate));
     const auto frames = (std::int64_t) audio->numFrames();
-    std::int64_t zeros = 0;
+    std::int64_t zeros = silence;
     for (std::int64_t i = 0; i < frames; ++i)
     {
         const bool sound = std::any_of (audio->channels.begin(), audio->channels.end(), [i] (const auto& c) { return c[std::size_t (i)] != 0.0f; });
@@ -1343,11 +1348,12 @@ void Engine::prepare (double newRate, int maxBlockSize)
     if (! (newRate > 0.0)) return;
     const double position = positionSeconds.load();
     scratchSize = std::max (64, maxBlockSize);
-    scratch.calloc (std::size_t (scratchSize) * 7);
+    scratch.calloc (std::size_t (scratchSize) * 8);
     matchStates = {};
     matchStream = {};
     handover = {};
     renderCut = false;
+    slowStartLeft = 0;
     probe = {};
     matchCellSamples = std::max<std::int64_t> (1, std::llround (matchCellSeconds * newRate));
     matchWindow = std::max (256, int (std::lround (matchWindowSeconds * newRate)));
@@ -1689,7 +1695,7 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
 }
 
 void Engine::handOverInSilence (const MixSnapshot& snap, const float* in0, const float* in1, const float* mixLeft, const float* mixRight,
-                                const float* reference, float* cover, int n, std::int64_t pos) noexcept
+                                const float* reference, float* cover, float* ceiling, int n, std::int64_t pos) noexcept
 {
     // Under a checked coverage range, where the edits play nothing and the transfer recorded digital silence
     // (the padding at a region's edges, a gap between regions) but the host plays sound (the region was moved
@@ -1697,23 +1703,81 @@ void Engine::handOverInSilence (const MixSnapshot& snap, const float* in0, const
     // (R2-02). Each condition must hold for a little while (a zero crossing is no silence, a sample of sound no
     // sound); cover then follows over its usual 5 ms ramp. Where the host plays the same digital silence, nothing
     // changes.
+    // Where the edits stop while the host's sound clearly goes on (the transferred material ends in the middle of
+    // the host's audio: a moved region played anyway, a region lengthened after the transfer), waiting for the
+    // quiet and then fading the host's sound in would leave a dip of a few ms (R4-02). The edits ahead are known
+    // (rendered) and the host's sound of this block too: the crossfade then ends where the edits stop (ceiling[]
+    // caps cover over the samples before; it is shorter where that lies before this block).
     auto& h = handover;
+    constexpr int run = Handover::run;
+    static_assert (run == handoverRun);
     if (h.nextPos != pos) h = Handover {};
     h.nextPos = pos + n;
+    const double sr = audioRate.load (std::memory_order_relaxed);
+    const int ramp = std::max (1, int (std::lround (0.005 * sr))); // (as the cover ramp)
+
+    // the edits and the transferred audio just after these samples, read when needed
+    bool aheadRead = false;
+    const auto readAhead = [&]
+    {
+        aheadRead = true;
+        h.aheadLeft.fill (0.0f);
+        h.aheadRight.fill (0.0f);
+        h.aheadReference.fill (0.0f);
+        for (const auto& t : snap.tracks)
+            if (t.left != 0.0f || t.right != 0.0f) t.cache->addTo (pos + n, run, h.aheadLeft.data(), h.aheadRight.data(), t.left, 0.0f, t.right, 0.0f);
+        for (const auto& r : snap.references)
+        {
+            const auto frames = (std::int64_t) r.audio->numFrames();
+            const auto a = std::max (pos + n, r.offset), b = std::min (pos + n + run, r.offset + frames);
+            const float scale = 1.0f / float (r.audio->channels.size());
+            for (const auto& ch : r.audio->channels)
+                for (auto p = a; p < b; ++p) h.aheadReference[std::size_t (p - pos - n)] += ch[std::size_t (p - r.offset)] * scale;
+        }
+    };
+    const auto quietAt = [&] (int i)
+    {
+        if (i < n)
+            return std::abs (reference[i]) <= handoverQuiet && std::abs (mixLeft[i]) <= handoverQuiet && std::abs (mixRight[i]) <= handoverQuiet;
+        if (! aheadRead) readAhead();
+        const auto k = std::size_t (i - n);
+        return std::abs (h.aheadReference[k]) <= handoverQuiet && std::abs (h.aheadLeft[k]) <= handoverQuiet && std::abs (h.aheadRight[k]) <= handoverQuiet;
+    };
+    const auto loud = [&] (int i) { return std::abs (in0[i]) > handoverLoud || (in1 != nullptr && std::abs (in1[i]) > handoverLoud); };
+
     auto it = std::partition_point (snap.coverage.begin(), snap.coverage.end(),
                                     [pos] (const std::pair<std::int64_t, std::int64_t>& r) { return r.second <= pos; });
+    bool wasQuiet = h.quietRun > 0;
     for (int i = 0; i < n; ++i)
     {
-        const bool quiet = std::abs (reference[i]) <= handoverQuiet && std::abs (mixLeft[i]) <= handoverQuiet
-                           && std::abs (mixRight[i]) <= handoverQuiet;
+        const bool quiet = quietAt (i);
         const bool sound = std::abs (in0[i]) > handoverQuiet || (in1 != nullptr && std::abs (in1[i]) > handoverQuiet);
-        h.quietRun = quiet ? std::min (h.quietRun + 1, handoverRun) : 0;
-        h.sinceSound = sound ? 0 : std::min (h.sinceSound + 1, handoverRun);
-        if (h.quietRun < handoverRun || h.sinceSound >= handoverRun) continue;
+        const bool starts = quiet && ! wasQuiet;
+        wasQuiet = quiet;
+        h.quietRun = quiet ? std::min (h.quietRun + 1, run) : 0;
+        h.sinceSound = sound ? 0 : std::min (h.sinceSound + 1, run);
+        if (! quiet || h.sinceSound >= run) h.handing = false;
         const auto p = pos + i;
         while (it != snap.coverage.end() && it->second <= p) ++it;
-        if (it != snap.coverage.end() && it->first <= p && snap.coverageChecked[std::size_t (it - snap.coverage.begin())] != 0)
-            cover[i] = 0.0f;
+        const bool checked = it != snap.coverage.end() && it->first <= p && snap.coverageChecked[std::size_t (it - snap.coverage.begin())] != 0;
+        if (starts && checked && ! h.handing)
+        {
+            // the edits stop here for a while: does the host's sound go on clearly (past a few samples of
+            // latency between the host's audio and the transferred audio)?
+            bool stays = true;
+            for (int k = i + 1; k < i + run && stays; ++k) stays = quietAt (k);
+            bool goesOn = false;
+            const int from = std::min (i + 8, n - 1), to = std::min (i + run, n);
+            for (int k = from; k < to && ! goesOn; ++k) goesOn = loud (k);
+            if (stays && goesOn)
+            {
+                const int first = std::max (0, i - ramp);
+                for (int k = first; k < i; ++k) ceiling[k] = std::min (ceiling[k], float (i - k) / float (i - first));
+                h.handing = true;
+            }
+        }
+        if (h.quietRun >= run && h.sinceSound < run) h.handing = true;
+        if (h.handing && checked) cover[i] = 0.0f;
     }
 }
 
@@ -1855,11 +1919,13 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     float* audR = audL + scratchSize;
     float* reference = audR + scratchSize; // host match check: what the input should be ...
     float* known = reference + scratchSize; // ... 1 where that was recorded
+    float* ceiling = known + scratchSize; // plugin: the most cover may be, per sample (see handOverInSilence)
     std::fill_n (mixL, n, 0.0f);
     std::fill_n (mixR, n, 0.0f);
     std::fill_n (cover, n, 0.0f);
     std::fill_n (audL, n, 0.0f);
     std::fill_n (audR, n, 0.0f);
+    std::fill_n (ceiling, n, 1.0f);
 
     const double sr = audioRate.load (std::memory_order_relaxed);
     const bool hostPlaying = host != nullptr && host->playing;
@@ -1870,6 +1936,20 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
 
     // an offline render that goes on where the last block ended stays cut (see checkHostMatch)
     if (! (nonRealtime && hostPlaying && hostPos == playedTo)) renderCut = false;
+
+    // A playback start (or the host's first call after it skipped this track: Logic calls a track only from about
+    // half a second before a region) where the host plays digital silence: the edits there (e.g. "Play Edits
+    // Anyway" over the old place of a moved region, R4-01) fade in from that silence over 20 ms instead of the 5 ms
+    // crossfade with the host's audio, and from the silence (not from a cover left over from where the host
+    // stopped calling without a stopped block).
+    if (host != nullptr && hostPlaying && (! wasActive || hostPos != playedTo))
+    {
+        bool silent = true;
+        for (int i = 0; i < std::min (n, handoverRun) && silent; ++i)
+            silent = std::abs (out0[i]) <= handoverQuiet && (out1 == nullptr || std::abs (out1[i]) <= handoverQuiet);
+        slowStartLeft = silent ? (int) std::lround (slowStartSeconds * sr) : 0;
+        if (silent) coverState = 0.0f;
+    }
 
     // ---- where are we ----
     if (host != nullptr)
@@ -2029,7 +2109,7 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
             if (comparing)
             {
                 const float* in1 = out1 != nullptr ? out1 + done : nullptr;
-                handOverInSilence (*snap, out0 + done, in1, mixL + done, mixR + done, reference, cover + done, int (segment), playPos);
+                handOverInSilence (*snap, out0 + done, in1, mixL + done, mixR + done, reference, cover + done, ceiling + done, int (segment), playPos);
                 if (checking && ! snap->onsets.empty()) probeMovedAudio (*snap, out0 + done, in1, int (segment), playPos);
             }
             playPos += segment;
@@ -2108,11 +2188,14 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
         // plugin: crossfade between the input and the edited audio at the borders of the material (cover[] has
         // the ramps; this follows them and makes any other change of cover, e.g. a host match verdict, a ramp too)
         const bool passThrough = armed && hostPlaying; // while recording a transfer the input is heard
+        const float slowStep = float (1.0 / (slowStartSeconds * sr));
         float c = coverState;
         for (int i = 0; i < n; ++i)
         {
             const float target = passThrough ? 0.0f : cover[i];
-            c += std::clamp (target - c, -coverStep, coverStep);
+            const float up = slowStartLeft > 0 ? slowStep : coverStep;
+            if (slowStartLeft > 0) --slowStartLeft;
+            c = std::min (c + std::clamp (target - c, -coverStep, up), ceiling[i]);
             if (out1 != nullptr)
             {
                 out0[i] = out0[i] * (1.0f - c) + (mixL[i] * c + audL[i]) * master;
