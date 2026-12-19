@@ -1485,6 +1485,9 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     // and leaves the transfer and the document alone. (A bounce over material would otherwise be recorded over
     // it: the exported file would be the dry input and the edits there would be gone.)
     bool armed = transferArmed.load (std::memory_order_relaxed) && ! nonRealtime;
+    // ... but the user may have armed it to transfer with a bounce: counted, so the UI can say why nothing was recorded
+    if (hostPlaying && nonRealtime && transferArmed.load (std::memory_order_relaxed))
+        armedBounceBlocks.fetch_add (1, std::memory_order_relaxed);
     if (ownsRecorder)
     {
         if (hostPlaying && nonRealtime)
@@ -1768,10 +1771,13 @@ juce::Result Engine::loadState (const void* data, std::size_t size)
     {
         if (! stillAlive->load()) return;
         {
+            // Checked and cleared in one step: a load given after this point sets pendingLoad again, and its own
+            // callback (queued after this one) applies it, so the last state the host gave is the one that stays.
             const std::lock_guard<std::mutex> lock (publishedMutex);
             if (pendingLoad != project) return; // a later load (or a load on the message thread) replaced it
+            pendingLoad.reset();
         }
-        applyProject (*project); // a copy: `published` still points to it until the load publishes its own
+        applyLoadedProject (*project); // a copy: `published` still points to it until the load publishes its own
     });
     return result;
 }
@@ -1782,6 +1788,11 @@ void Engine::applyProject (ProjectData project)
         const std::lock_guard<std::mutex> lock (publishedMutex);
         pendingLoad.reset(); // this load is the latest: a deferred one that has not run yet is out of date
     }
+    applyLoadedProject (std::move (project));
+}
+
+void Engine::applyLoadedProject (ProjectData project)
+{
     cancelAllJobs();
     analysisCancelled.clear();
     // A pass recorded for the old project (still being recorded, or waiting in the recorder's queue) must not
@@ -1802,7 +1813,9 @@ void Engine::applyProject (ProjectData project)
     cycleStart.store (project.settings.cycleStart);
     cycleEnd.store (project.settings.cycleEnd);
     theSession.setSnap (project.settings.snap);
-    theSession.uiState() = project.settings.uiState.isValid() ? project.settings.uiState : juce::ValueTree ("UI");
+    // a private copy: ValueTrees share their data, and `project` may be the state published for saveState() on
+    // the host's thread (a deferred load), which must not change under it while the UI edits its own tree
+    theSession.uiState() = project.settings.uiState.isValid() ? project.settings.uiState.createCopy() : juce::ValueTree ("UI");
     locate (project.settings.position);
     theSession.reset (std::move (project.state), project.settings.activeTrack, std::move (project.settings.selection));
     // the host gave us this state (or it was opened from a file): not a change to report to the host

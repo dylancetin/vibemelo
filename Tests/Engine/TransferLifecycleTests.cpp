@@ -344,6 +344,7 @@ VM_TEST ("transfer: an offline bounce with the transfer armed renders the edits 
 
     // The user arms the transfer (or left it armed) and bounces offline over the transferred range.
     engine.setTransferArmed (true);
+    const auto noticesBefore = engine.armedOfflineBounceBlocks();
     host.offline = true;
     host.pos = 0;
     bool any = false;
@@ -385,13 +386,17 @@ VM_TEST ("transfer: an offline bounce with the transfer armed renders the edits 
     CHECK (engine.document().findTrack (id)->findNote (noteId) != nullptr
            && engine.document().findTrack (id)->findNote (noteId)->pitchShift == 2.0f);
     CHECK (engine.isTransferArmed());
+    // the UI is told, so it can say why nothing was recorded
+    CHECK (engine.armedOfflineBounceBlocks() > noticesBefore);
 
-    // realtime playback still records while armed
+    // realtime playback still records while armed (and is not counted)
+    const auto noticesAfter = engine.armedOfflineBounceBlocks();
     host.offline = false;
     host.pos = 0;
     bool all = true;
     host.play (0.5, 3, &all);
     CHECK (all);
+    CHECK (engine.armedOfflineBounceBlocks() == noticesAfter);
     host.stopped();
     CHECK (! engine.isTransferArmed());
     CHECK (settle (engine));
@@ -410,8 +415,10 @@ VM_TEST ("transfer: a take ended by the watchdog does not go on in an offline bo
     // an offline bounce right where the take ended (the host is fast offline: forward is all it could check)
     host.offline = true;
     bool any = false;
+    const auto notices = engine.armedOfflineBounceBlocks();
     host.play (0.5, 4, nullptr, &any);
     CHECK (! any && ! engine.isTransferArmed());
+    CHECK (engine.armedOfflineBounceBlocks() == notices); // not armed: nothing to explain
     host.silence (1000.0);
 
     // and the take is not resumed by a realtime playback after the bounce either

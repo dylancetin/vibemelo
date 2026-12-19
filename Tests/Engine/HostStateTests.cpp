@@ -4,7 +4,9 @@
 #include "EngineTestKit.h"
 #include "Plugin/PluginProcessor.h"
 #include <atomic>
+#include <functional>
 #include <thread>
+#include <utility>
 
 using namespace vm;
 using namespace vmtest;
@@ -326,4 +328,64 @@ VM_TEST ("release and prepare at another sample rate keep the latest state, with
     restored.saveState (again);
     CHECK (sameDocuments (loadedDocument (again), expected));
     restored.cancelAllJobs();
+}
+
+VM_TEST ("states the host gives in quick succession off the message thread: the last one given is the one kept (R1b-02)")
+{
+    const ScopedMessageManager messageManager;
+    // three different projects, as the host would give them
+    std::vector<juce::MemoryBlock> states;
+    std::vector<Document> documents;
+    for (int k = 0; k < 3; ++k)
+    {
+        Engine source (manualOptions());
+        for (int t = 0; t <= k; ++t)
+            source.addTrack (makeAudio (0.5 + 0.25 * k, rate, 1, 10 + 3 * k + t), "track " + juce::String (t));
+        CHECK (settle (source));
+        juce::MemoryBlock state;
+        source.saveState (state);
+        states.push_back (state);
+        documents.push_back (source.document());
+    }
+
+    Engine engine (hostedOptions());
+    SimHost host (engine);
+    const auto loadOffThread = [&] (const juce::MemoryBlock& state)
+    {
+        juce::Result loaded = juce::Result::fail ("not run");
+        std::thread ([&] { loaded = engine.loadState (state.getData(), state.getSize()); }).join();
+        CHECK (loaded.wasOk());
+    };
+
+    // Two loads before the message thread gets to either. Then, while the first one that is applied is being
+    // applied (between its check and its end), the host gives a third: that one must win, not be dropped.
+    struct Listener : SessionListener
+    {
+        std::function<void()> onReset;
+        void documentChanged (const DocumentChange& c) override
+        {
+            if (c.kind == DocumentChange::Kind::Reset && onReset) std::exchange (onReset, nullptr)();
+        }
+    } listener;
+    engine.session().addListener (&listener);
+    listener.onReset = [&]
+    {
+        loadOffThread (states[2]);
+        // the third load's apply was queued by now: stop after it
+        juce::MessageManager::callAsync ([] { juce::MessageManager::getInstance()->stopDispatchLoop(); });
+    };
+    loadOffThread (states[0]);
+    loadOffThread (states[1]);
+    CHECK (sameDocuments (loadedDocument (saveOffThread (engine)), documents[1]));
+    juce::MessageManager::getInstance()->runDispatchLoop();
+    engine.session().removeListener (&listener);
+
+    CHECK (listener.onReset == nullptr); // the second load was applied (the first one was skipped) ...
+    CHECK (sameDocuments (engine.document(), documents[2])); // ... and then the third, given during that apply
+    CHECK (settle (engine));
+    CHECK (sameDocuments (loadedDocument (saveOffThread (engine)), documents[2]));
+    juce::MemoryBlock onThread;
+    engine.saveState (onThread);
+    CHECK (sameDocuments (loadedDocument (onThread), documents[2]));
+    engine.cancelAllJobs();
 }

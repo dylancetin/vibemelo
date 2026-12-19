@@ -222,9 +222,13 @@ public:
           - a project is loaded (loadState, loadProject, newProject).
         Loading a project also drops passes that were recorded before it and not yet merged.
         Only realtime playback records (R1b-06): an offline bounce or freeze (process()'s nonRealtime) plays the
-        edits as if the transfer were disarmed, records nothing and leaves the transfer armed. Any thread. */
+        edits as if the transfer were disarmed, records nothing and leaves the transfer armed (see
+        armedOfflineBounceBlocks()). Any thread. */
     void setTransferArmed (bool);
     bool isTransferArmed() const noexcept { return transferArmed.load(); }
+    /** Counts the blocks of offline bounces that ran with the transfer armed (and so recorded nothing): while it
+        goes up, and for a while after, the UI tells the user to transfer in realtime instead. Any thread. */
+    std::uint32_t armedOfflineBounceBlocks() const noexcept { return armedBounceBlocks.load(); }
     /** True while input is being recorded. Any thread. */
     bool isRecording() const noexcept { return recordingNow.load(); }
     /** True if process() is being driven by a host transport (plugin), false for the standalone. Any thread. */
@@ -364,6 +368,7 @@ private:
     void endTake (bool hostMayStillPlay);
     void takeRecorderBlocking() noexcept;
     void applyProject (ProjectData);
+    void applyLoadedProject (ProjectData); // applyProject() once pendingLoad has been dealt with
     void applySampleRate();
     void notifyTransport();
     void processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap,
@@ -447,6 +452,7 @@ private:
     std::atomic<double> hostBpm { 0.0 };
     std::atomic<std::uint64_t> armSerial { 0 };    // counts setTransferArmed calls
     std::atomic<std::uint32_t> playRefusals { 0 };
+    std::atomic<std::uint32_t> armedBounceBlocks { 0 };
     std::atomic<double> lastProcessMs { -1.0e300 }; // clock() when process() last returned
     std::atomic<std::uint64_t> processCalls { 0 };  // counts process() calls (at their start)
     std::atomic<bool> takeActive { false };         // take.active, readable without owning the recorder

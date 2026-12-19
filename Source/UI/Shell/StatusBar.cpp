@@ -9,6 +9,7 @@ StatusBar::StatusBar (AppContext& c) : ctx (c)
     ctx.view.addChangeListener (this);
     seenPlayRefusals = ctx.engine.localPlayRefusals();
     seenTransfers = ctx.engine.lastTransferNotice().serial;
+    seenArmedBounces = ctx.engine.armedOfflineBounceBlocks();
     update();
     startTimerHz (4);
 }
@@ -19,10 +20,10 @@ StatusBar::~StatusBar()
     ctx.session.removeListener (this);
 }
 
-void StatusBar::showMessage (const juce::String& text)
+void StatusBar::showMessage (const juce::String& text, int ticks)
 {
     message = text;
-    messageTicks = 20; // about 5 seconds
+    messageTicks = ticks; // 4 per second
     repaint();
 }
 
@@ -38,6 +39,12 @@ void StatusBar::timerCallback()
     {
         seenPlayRefusals = refusals;
         showMessage ("The host is not running VibeMelo while it is stopped: start playback in the host to hear the edits");
+    }
+    if (const auto bounces = ctx.engine.armedOfflineBounceBlocks(); bounces != seenArmedBounces)
+    {
+        seenArmedBounces = bounces;
+        // shown again at each poll while the bounce runs, so it stays up for a while after it
+        showMessage ("Offline bounce isn't recorded. Use real-time playback (or a real-time bounce) to transfer.", 40);
     }
     if (const auto notice = ctx.engine.lastTransferNotice(); notice.serial != seenTransfers)
     {

@@ -13,8 +13,8 @@ public:
     explicit StatusBar (AppContext&);
     ~StatusBar() override;
 
-    /** Shows a message for a few seconds in place of the tool hint. */
-    void showMessage (const juce::String&);
+    /** Shows a message in place of the tool hint for a while (ticks of the 4 Hz timer; 20 is about 5 seconds). */
+    void showMessage (const juce::String&, int ticks = 20);
     void paint (juce::Graphics&) override;
     void mouseDown (const juce::MouseEvent&) override { returnFocusToEditor (*this); }
 
@@ -36,6 +36,7 @@ private:
     int messageTicks = 0;
     std::uint32_t seenPlayRefusals = 0;
     std::uint64_t seenTransfers = 0;
+    std::uint32_t seenArmedBounces = 0;
 };
 
 /** Plugin: a notice over the top of the note editor when the host's audio no longer matches the transfer (the region
