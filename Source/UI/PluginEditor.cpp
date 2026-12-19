@@ -318,6 +318,9 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
     - a key that arrives at the wrapper's top-level component without passing the editor (no JUCE focus) is
       offered to the editor where its focus was last (WrapperKeyBridge).
     The editor then keeps its keys (editorOwnsKey, R1-13) and leaves the rest to the host as before.
+    Logic with an out-of-process AU can keep every key although all of that is in order (R4-KEYS): after a click
+    that follows a key that went elsewhere, nativefocus::FocusRescue takes the next step to win the keys back, and
+    when none is left the status bar tells the user how to do it by hand (in Logic, once per editor).
 */
 struct VibeMeloEditor::KeyFocusGuard final : private juce::MouseListener,
                                              private juce::FocusChangeListener,
@@ -327,6 +330,11 @@ struct VibeMeloEditor::KeyFocusGuard final : private juce::MouseListener,
     KeyFocusGuard (VibeMeloEditor& e, bool inHost)
         : editor (e), hosted (inHost), bridge (e, [this] (const juce::KeyPress& k) { return routeStrayKey (k); })
     {
+        if (hosted)
+        {
+            rescue = std::make_unique<nativefocus::FocusRescue> (editor);
+            hostIsLogic = juce::PluginHostType().isLogic() || juce::PluginHostType::hostIdReportedByWrapper.containsIgnoreCase ("logic");
+        }
         bridge.viewIsFirstResponder = [this]
         {
             const bool ours = nativefocus::viewIsFirstResponder (editor);
@@ -353,6 +361,7 @@ struct VibeMeloEditor::KeyFocusGuard final : private juce::MouseListener,
 
     ~KeyFocusGuard() override
     {
+        rescue.reset();
         stopTimer();
         moveTap (nullptr);
         juce::Desktop::getInstance().removeFocusChangeListener (this);
@@ -390,6 +399,8 @@ private:
     VibeMeloEditor& editor;
     const bool hosted;
     WrapperKeyBridge bridge;
+    std::unique_ptr<nativefocus::FocusRescue> rescue; // in a host only
+    bool hostIsLogic = false;
     juce::Component::SafePointer<juce::Component> tapped; // the focused component, while logging
     juce::String lastState;
 
@@ -454,6 +465,24 @@ private:
     void mouseUp (const juce::MouseEvent& e) override
     {
         if (e.eventComponent != nullptr && e.eventComponent == editor.grip.get()) claimFocus ("resize grip released");
+        rescueKeys();
+    }
+
+    /** After a click: if a key went to another application since the last click, try the next way to get the keys
+        (R4-KEYS). Not behind a dialog: the click may just have opened it, and it must keep the focus. */
+    void rescueKeys()
+    {
+        if (rescue == nullptr || editor.isCurrentlyBlockedByAnotherModalComponent()) return;
+        switch (rescue->afterClick())
+        {
+            case KeyFocusRescue::Step::none:
+            case KeyFocusRescue::Step::activationCycle: break; // the window gets its key status back later, by itself
+            case KeyFocusRescue::Step::refreshResponder:
+            case KeyFocusRescue::Step::resignAndMakeKey: claimFocus ("focus rescue"); break;
+            case KeyFocusRescue::Step::showHint:
+                if (hostIsLogic) editor.shell->statusBar.showMessage ("Keys not reaching VibeMelo? Click another app and back to Logic.", 60);
+                break;
+        }
     }
 
     // ---- FocusChangeListener (asynchronous)

@@ -34,5 +34,13 @@ juce::String buildInfo()
     return "built with an unknown compiler";
    #endif
 }
+
+// Only an out-of-process macOS host (Logic) keeps the keys from a view that thinks it has them.
+struct FocusRescue::Impl
+{
+};
+FocusRescue::FocusRescue (juce::Component&) {}
+FocusRescue::~FocusRescue() = default;
+KeyFocusRescue::Step FocusRescue::afterClick() { return KeyFocusRescue::Step::none; }
 } // namespace vm::ui::nativefocus
 #endif

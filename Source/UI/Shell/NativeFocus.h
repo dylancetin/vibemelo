@@ -4,7 +4,9 @@
 // responder), and then the editor never sees a key (R2-03).
 // macOS: NativeFocusMac.mm. Windows and Linux: NativeFocusOther.cpp.
 #pragma once
+#include "UI/Shell/KeyFocusRescue.h"
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <memory>
 
 namespace vm::ui::nativefocus
 {
@@ -25,4 +27,25 @@ juce::String describe (juce::Component&);
 /** How the plugin was built, for the key log: on macOS the SDK (__MAC_OS_X_VERSION_MAX_ALLOWED), the deployment
     target (__MAC_OS_X_VERSION_MIN_REQUIRED) and the compiler; elsewhere the compiler. */
 juce::String buildInfo();
+
+/**
+    R4-KEYS: wins the host's keyboard focus back for an editor whose keys go to another application (Logic with an
+    out-of-process AU, see KeyFocusRescue.h). macOS watches the keys its process receives and the system's last key
+    and mouse times; after a click into the editor that followed a key that went elsewhere it takes the next step of
+    KeyFocusRescue and logs it to the key log. A no-op while keys reach the editor, and on Windows and Linux.
+*/
+class FocusRescue
+{
+public:
+    explicit FocusRescue (juce::Component& editor);
+    ~FocusRescue();
+
+    /** After a click into the editor ended (not while a dialog is in front). Returns the step it took: showHint
+        means every step failed and the caller should tell the user (once). */
+    KeyFocusRescue::Step afterClick();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
 } // namespace vm::ui::nativefocus
