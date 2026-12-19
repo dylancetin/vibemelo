@@ -203,6 +203,66 @@ VM_TEST ("the host is told when the project changed, debounced, and not for load
     CHECK (told == 0);
 }
 
+VM_TEST ("the host is told when a transfer pass is merged, not for a bypass, a dropped audition or a bypassed offline bounce")
+{
+    int told = 0;
+    Engine engine (hostedOptions());
+    engine.setHostStateChangedCallback ([&] { ++told; });
+    SimHost host (engine);
+
+    // a transfer: the merged pass (and its analysis) changes the project
+    engine.setTransferArmed (true);
+    host.play (1.5, 3);
+    host.block (false, 3);
+    CHECK (! engine.isTransferArmed());
+    CHECK (settleIdle (engine));
+    CHECK (engine.document().tracks.size() == 1);
+    CHECK (engine.session().undoName() == "Transfer");
+    CHECK (told >= 1);
+    if (engine.document().tracks.empty()) return;
+    const auto id = engine.document().tracks.front().id;
+
+    told = 0;
+    const auto bounces = engine.armedOfflineBounceBlocks();
+    // bypassed in the middle of playback, then playing again
+    host.pos = 0;
+    host.play (0.5, 3);
+    for (int k = 0; k < 40; ++k)
+    {
+        engine.processBypassed();
+        advanceClock (blockMs);
+    }
+    engine.update();
+    host.play (0.5, 3);
+    host.block (false, 3);
+    // an audition asked for while the host does not call, dropped when it calls again; one dropped by a bypass
+    engine.auditionRange (id, 0.1, 0.6);
+    host.silence (1000.0);
+    host.pos = 0;
+    host.play (0.3, 3);
+    host.block (false, 3);
+    engine.auditionRange (id, 0.1, 0.6);
+    engine.processBypassed();
+    host.block (false, 3);
+    // an offline bounce with the transfer armed while the plugin is bypassed (the host calls only
+    // processBlockBypassed, which has no nonRealtime): nothing recorded, nothing counted
+    engine.setTransferArmed (true);
+    for (int k = 0; k < 40; ++k)
+    {
+        engine.processBypassed();
+        advanceClock (blockMs);
+        if (k % 8 == 0) engine.update();
+    }
+    CHECK (! engine.isRecording());
+    engine.setTransferArmed (false);
+    CHECK (settleIdle (engine));
+
+    CHECK (told == 0);
+    CHECK (engine.armedOfflineBounceBlocks() == bounces);
+    CHECK (engine.document().tracks.size() == 1);
+    CHECK (engine.session().undoName() == "Transfer");
+}
+
 VM_TEST ("the processor reports project changes to the host as a non-parameter state change (R1b-05)")
 {
     struct Listener : juce::AudioProcessorListener
