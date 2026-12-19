@@ -149,7 +149,9 @@ HostMismatchNotice::HostMismatchNotice (AppContext& c) : ctx (c), close (Icon::N
     };
     playAnyway.setText ("Play Edits Anyway");
     playAnyway.setFilled (true);
-    playAnyway.setTooltip ("Plays the edits where they were transferred, whatever the host plays there (until the project is loaded again)");
+    playAnyway.setTooltip ("Plays the edits where they were transferred, whatever the host plays there (until the project is loaded again). "
+                            "The edits play only where the host runs the plugin: some hosts (e.g. Logic) skip a track where it has "
+                            "no region, so at a moved region's old place they play only shortly before its new place.");
     playAnyway.onClick = [this]
     {
         ctx.engine.setHostMatchCheck (false);

@@ -96,6 +96,7 @@ constexpr double mutedRatio = 1.0e-5;       // the input this far (50 dB) below 
 constexpr float handoverQuiet = 1.0e-5f;    // |sample| (-100 dBFS): the edits play nothing, nothing was recorded
 constexpr int handoverRun = 32;             // samples: that long quiet before the host's sound is let through
 constexpr float handoverLoud = 1.0e-3f;     // |sample| (-60 dBFS): the host's sound goes on clearly where the edits end
+constexpr int cutWindow = 64;               // samples: transferred audio as loud over this long before its silence: cut
 // a playback start (the host's first call there) in digital silence (see processChunk)
 constexpr double slowStartSeconds = 0.02;   // the edits fade in from the host's silence over this long
 // moved region found by its content (see Engine::probeMovedAudio)
@@ -1348,7 +1349,9 @@ void Engine::prepare (double newRate, int maxBlockSize)
     if (! (newRate > 0.0)) return;
     const double position = positionSeconds.load();
     scratchSize = std::max (64, maxBlockSize);
-    scratch.calloc (std::size_t (scratchSize) * 8);
+    // a cover ramp, the inset at a material edge and a quiet run
+    aheadSize = std::max (1, int (std::lround (0.005 * newRate))) + int (std::lround (0.008 * newRate)) + handoverRun;
+    scratch.calloc (std::size_t (scratchSize) * 8 + std::size_t (aheadSize) * 4);
     matchStates = {};
     matchStream = {};
     handover = {};
@@ -1434,9 +1437,10 @@ void Engine::process (juce::AudioBuffer<float>& buffer, const HostTransport* hos
 
     if (nonRealtime && (hostPlaying || playing.load()))
     {
-        // offline bounce: quality before speed, wait until the range about to play is rendered
+        // offline bounce: quality before speed, wait until the range about to play is rendered (and what
+        // handOverInSilence reads ahead of it: otherwise its decisions could differ between bounces)
         const double start = hostPlaying ? double (hostPos) / sr : positionSeconds.load();
-        for (int i = 0; i < 10000 && ! renderer.isRangeClean (start, start + double (total) / sr); ++i)
+        for (int i = 0; i < 10000 && ! renderer.isRangeClean (start, start + double (total + aheadSize) / sr); ++i)
             std::this_thread::sleep_for (std::chrono::milliseconds (1));
     }
 
@@ -1706,44 +1710,82 @@ void Engine::handOverInSilence (const MixSnapshot& snap, const float* in0, const
     // Where the edits stop while the host's sound clearly goes on (the transferred material ends in the middle of
     // the host's audio: a moved region played anyway, a region lengthened after the transfer), waiting for the
     // quiet and then fading the host's sound in would leave a dip of a few ms (R4-02). The edits ahead are known
-    // (rendered) and the host's sound of this block too: the crossfade then ends where the edits stop (ceiling[]
-    // caps cover over the samples before; it is shorter where that lies before this block).
+    // (rendered): the crossfade then ends before the edits stop (ceiling[] caps cover over the 5 ms before). As at
+    // any edge of the material it ends 8 ms before it, where the renderer starts to fade the note out (a crossfade
+    // into that fade would still dip). Where the edits stop within that long after this block, it begins in this
+    // block (the edits are read that far ahead, and the host's sound at the end of this block is taken to go on)
+    // and goes on in the next ones.
     auto& h = handover;
-    constexpr int run = Handover::run;
-    static_assert (run == handoverRun);
+    constexpr int run = handoverRun;
     if (h.nextPos != pos) h = Handover {};
     h.nextPos = pos + n;
     const double sr = audioRate.load (std::memory_order_relaxed);
-    const int ramp = std::max (1, int (std::lround (0.005 * sr))); // (as the cover ramp)
+    const int ramp = std::max (1, int (std::lround (0.005 * sr)));        // (as the cover ramp)
+    const int inset = std::max (0, std::min (int (std::lround (0.008 * sr)), aheadSize - run - ramp)); // (as materialInset)
 
-    // the edits and the transferred audio just after these samples, read when needed
-    bool aheadRead = false;
-    const auto readAhead = [&]
+    // the crossfade before the edits stop at quietAt (as far before as this block allows)
+    const auto applyRamp = [&]
     {
-        aheadRead = true;
-        h.aheadLeft.fill (0.0f);
-        h.aheadRight.fill (0.0f);
-        h.aheadReference.fill (0.0f);
+        const auto a = std::max (pos, h.rampEnd - h.rampLength), b = std::min (pos + n, h.quietAt);
+        for (auto p = a; p < b; ++p)
+            ceiling[p - pos] = std::min (ceiling[p - pos], std::max (0.0f, float (h.rampEnd - p) / float (h.rampLength)));
+    };
+    const auto rampTo = [&] (std::int64_t quietAt)
+    {
+        h.quietAt = quietAt;
+        h.rampEnd = quietAt - inset;
+        h.rampLength = ramp;
+        if (h.rampEnd - h.rampLength < pos) // (the samples before were played without it: from here on)
+        {
+            h.rampEnd = std::min (quietAt, pos + ramp);
+            h.rampLength = h.rampEnd - pos;
+        }
+        if (h.rampLength > 0) applyRamp();
+    };
+    // a crossfade that began in an earlier block goes on here
+    if (h.rampLength > 0) applyRamp();
+
+    // the edits and the transferred audio just after these samples, read when needed (into scratch: no
+    // allocation on the audio thread)
+    float* aheadLeft = scratch.get() + std::size_t (scratchSize) * 8;
+    float* aheadRight = aheadLeft + aheadSize;
+    float* aheadReference = aheadRight + aheadSize;
+    float* history = aheadReference + aheadSize; // |transferred audio| before pos: a ring of aheadSize samples
+    int aheadRead = 0;
+    const auto readAhead = [&] (int count)
+    {
+        count = std::min (count, aheadSize);
+        if (count <= aheadRead) return;
+        std::fill_n (aheadLeft, count, 0.0f);
+        std::fill_n (aheadRight, count, 0.0f);
+        std::fill_n (aheadReference, count, 0.0f);
         for (const auto& t : snap.tracks)
-            if (t.left != 0.0f || t.right != 0.0f) t.cache->addTo (pos + n, run, h.aheadLeft.data(), h.aheadRight.data(), t.left, 0.0f, t.right, 0.0f);
+            if (t.left != 0.0f || t.right != 0.0f) t.cache->addTo (pos + n, count, aheadLeft, aheadRight, t.left, 0.0f, t.right, 0.0f);
         for (const auto& r : snap.references)
         {
             const auto frames = (std::int64_t) r.audio->numFrames();
-            const auto a = std::max (pos + n, r.offset), b = std::min (pos + n + run, r.offset + frames);
+            const auto a = std::max (pos + n, r.offset), b = std::min (pos + n + count, r.offset + frames);
             const float scale = 1.0f / float (r.audio->channels.size());
             for (const auto& ch : r.audio->channels)
-                for (auto p = a; p < b; ++p) h.aheadReference[std::size_t (p - pos - n)] += ch[std::size_t (p - r.offset)] * scale;
+                for (auto p = a; p < b; ++p) aheadReference[p - pos - n] += ch[std::size_t (p - r.offset)] * scale;
         }
+        aheadRead = count;
     };
     const auto quietAt = [&] (int i)
     {
         if (i < n)
             return std::abs (reference[i]) <= handoverQuiet && std::abs (mixLeft[i]) <= handoverQuiet && std::abs (mixRight[i]) <= handoverQuiet;
-        if (! aheadRead) readAhead();
+        readAhead (run);
         const auto k = std::size_t (i - n);
-        return std::abs (h.aheadReference[k]) <= handoverQuiet && std::abs (h.aheadLeft[k]) <= handoverQuiet && std::abs (h.aheadRight[k]) <= handoverQuiet;
+        return std::abs (aheadReference[k]) <= handoverQuiet && std::abs (aheadLeft[k]) <= handoverQuiet && std::abs (aheadRight[k]) <= handoverQuiet;
     };
     const auto loud = [&] (int i) { return std::abs (in0[i]) > handoverLoud || (in1 != nullptr && std::abs (in1[i]) > handoverLoud); };
+    const auto checkedAt = [&] (std::int64_t p)
+    {
+        const auto r = std::partition_point (snap.coverage.begin(), snap.coverage.end(),
+                                             [p] (const std::pair<std::int64_t, std::int64_t>& c) { return c.second <= p; });
+        return r != snap.coverage.end() && r->first <= p && snap.coverageChecked[std::size_t (r - snap.coverage.begin())] != 0;
+    };
 
     auto it = std::partition_point (snap.coverage.begin(), snap.coverage.end(),
                                     [pos] (const std::pair<std::int64_t, std::int64_t>& r) { return r.second <= pos; });
@@ -1760,7 +1802,9 @@ void Engine::handOverInSilence (const MixSnapshot& snap, const float* in0, const
         const auto p = pos + i;
         while (it != snap.coverage.end() && it->second <= p) ++it;
         const bool checked = it != snap.coverage.end() && it->first <= p && snap.coverageChecked[std::size_t (it - snap.coverage.begin())] != 0;
-        if (starts && checked && ! h.handing)
+        if (starts && p == h.quietAt)
+            h.handing = true; // the crossfade found ahead ends here
+        else if (starts && checked && ! h.handing)
         {
             // the edits stop here for a while: does the host's sound go on clearly (past a few samples of
             // latency between the host's audio and the transferred audio)?
@@ -1771,14 +1815,90 @@ void Engine::handOverInSilence (const MixSnapshot& snap, const float* in0, const
             for (int k = from; k < to && ! goesOn; ++k) goesOn = loud (k);
             if (stays && goesOn)
             {
-                const int first = std::max (0, i - ramp);
-                for (int k = first; k < i; ++k) ceiling[k] = std::min (ceiling[k], float (i - k) / float (i - first));
+                rampTo (p); // (shorter where that lies before this block and was not seen ahead of it)
                 h.handing = true;
             }
         }
         if (h.quietRun >= run && h.sinceSound < run) h.handing = true;
         if (h.handing && checked) cover[i] = 0.0f;
     }
+
+    // Do the edits stop soon after this block, under the host's sound? Then the crossfade begins here. The host's
+    // sound ahead is not known yet: it is taken to go on where the transferred audio was cut (still loud just
+    // before its digital silence: the transfer or the region ended in the middle of a sound). Where that faded out,
+    // the host's audio is likely the same (played in place) and ends there too; where it goes on anyway, the
+    // hand-over is found above once it is heard. (Read only where it can be: the samples ahead not yet known to be
+    // all sound, with the same snapshot.)
+    const auto end = pos + n;
+    const int within = ramp + inset;
+    const auto lookAhead = [&]
+    {
+        if (wasQuiet || h.handing || h.quietAt >= end || n < 8) return;
+        if (h.noStartSnapshot == &snap && end + within <= h.noStartBefore) return;
+        bool hostGoesOn = false;
+        for (int k = n - 8; k < n && ! hostGoesOn; ++k) hostGoesOn = loud (k);
+        if (! hostGoesOn) return;
+        readAhead (within + run);
+        const auto quietAhead = [&] (int k)
+        {
+            return std::abs (aheadReference[k]) <= handoverQuiet && std::abs (aheadLeft[k]) <= handoverQuiet && std::abs (aheadRight[k]) <= handoverQuiet;
+        };
+        // |transferred audio| at timeline sample p (0 where not known)
+        const auto referenceAt = [&] (std::int64_t p) -> float
+        {
+            if (p >= end) return std::abs (aheadReference[p - end]);
+            if (p >= pos) return std::abs (reference[p - pos]);
+            const auto back = int (pos - p); // 1: the sample just before this block
+            return back > h.historyCount ? 0.0f : history[(h.historyAt - back + aheadSize) % aheadSize];
+        };
+        // cut before q: where it last sounds (within a ramp before q), as loud over its last samples as over the
+        // ramp before (a fade-out is quieter by then)
+        const auto cutAt = [&] (std::int64_t q)
+        {
+            auto e = q;
+            while (e > q - ramp && referenceAt (e - 1) <= handoverQuiet) --e;
+            if (e == q - ramp) return false;
+            float last = 0.0f, earlier = 0.0f;
+            for (auto p = e - ramp; p < e; ++p)
+            {
+                auto& peak = p >= e - cutWindow ? last : earlier;
+                peak = std::max (peak, referenceAt (p));
+            }
+            return last > handoverLoud && last >= 0.5f * earlier;
+        };
+        bool anyQuiet = false;
+        bool before = false; // (quiet at the end of this block: no)
+        for (int j = 0; j < within; ++j)
+        {
+            const bool q = quietAhead (j);
+            anyQuiet = anyQuiet || q;
+            const bool starts = q && ! before;
+            before = q;
+            if (! starts) continue;
+            bool stays = true;
+            for (int k = j + 1; k < j + run && stays; ++k) stays = quietAhead (k);
+            if (stays && checkedAt (end + j))
+            {
+                if (cutAt (end + j)) rampTo (end + j);
+                return;
+            }
+        }
+        for (int j = within; j < within + run && ! anyQuiet; ++j) anyQuiet = quietAhead (j);
+        if (! anyQuiet)
+        {
+            h.noStartSnapshot = &snap;
+            h.noStartBefore = end + within + run;
+        }
+    };
+    lookAhead();
+
+    // this block's transferred audio goes into the history
+    for (int i = 0; i < n; ++i)
+    {
+        history[h.historyAt] = std::abs (reference[i]);
+        h.historyAt = (h.historyAt + 1) % aheadSize;
+    }
+    h.historyCount = std::min (h.historyCount + n, aheadSize);
 }
 
 void Engine::probeMovedAudio (const MixSnapshot& snap, const float* in0, const float* in1, int n, std::int64_t pos) noexcept
@@ -1941,8 +2061,10 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     // half a second before a region) where the host plays digital silence: the edits there (e.g. "Play Edits
     // Anyway" over the old place of a moved region, R4-01) fade in from that silence over 20 ms instead of the 5 ms
     // crossfade with the host's audio, and from the silence (not from a cover left over from where the host
-    // stopped calling without a stopped block).
-    if (host != nullptr && hostPlaying && (! wasActive || hostPos != playedTo))
+    // stopped calling without a stopped block). Only a real jump counts: hosts whose position does not advance by
+    // exactly the block (seconds only, a play rate other than 1) must not restart the fade at every block.
+    const auto jump = std::max<std::int64_t> (n, std::llround (0.01 * sr));
+    if (host != nullptr && hostPlaying && (! wasActive || std::llabs (hostPos - playedTo) > jump))
     {
         bool silent = true;
         for (int i = 0; i < std::min (n, handoverRun) && silent; ++i)
@@ -2193,6 +2315,10 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
         for (int i = 0; i < n; ++i)
         {
             const float target = passThrough ? 0.0f : cover[i];
+            // the slow fade-in is for the host's silence only: where the input has sound (a note just after the
+            // playback start) the edits replace it over the usual crossfade
+            if (slowStartLeft > 0 && (std::abs (out0[i]) > handoverQuiet || (out1 != nullptr && std::abs (out1[i]) > handoverQuiet)))
+                slowStartLeft = 0;
             const float up = slowStartLeft > 0 ? slowStep : coverStep;
             if (slowStartLeft > 0) --slowStartLeft;
             c = std::min (c + std::clamp (target - c, -coverStep, up), ceiling[i]);

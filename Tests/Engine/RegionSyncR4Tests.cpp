@@ -11,7 +11,7 @@ using namespace vmtest;
 namespace
 {
 constexpr double rate = 48000.0;
-constexpr int blockSize = 512;
+int blockSize = 512; // the host's block size (tests may change it before LogicHost::play)
 
 std::atomic<double> fakeNow { 1000.0 };
 double fakeClock() { return fakeNow.load(); }
@@ -41,7 +41,7 @@ struct LogicHost
 {
     explicit LogicHost (Engine& e, int channels) : engine (e), buffer (channels, blockSize)
     {
-        engine.prepare (rate, blockSize);
+        engine.prepare (rate, 4096);
         engine.update();
     }
 
@@ -50,6 +50,7 @@ struct LogicHost
         [from, to), silence where the plugin was not called. */
     std::vector<float> play (std::int64_t from, std::int64_t to, bool offline = false)
     {
+        buffer.setSize (buffer.getNumChannels(), blockSize, false, false, true);
         std::vector<float> out (std::size_t (to - from), 0.0f);
         auto first = std::max (from, at (regionAt - 0.6)), last = std::min (to, at (regionAt) + (std::int64_t) source.size() + at (3.0));
         if (callsEverywhere) first = from, last = to;
@@ -59,7 +60,7 @@ struct LogicHost
             HostTransport h;
             h.playing = true;
             h.hasTimeSamples = true;
-            h.timeSamples = pos;
+            h.timeSamples = pos + ((k % 2) == 1 ? jitter : 0);
             h.timeSeconds = double (pos) / rate;
             h.bpm = 120.0;
             for (int c = 0; c < buffer.getNumChannels(); ++c)
@@ -85,6 +86,7 @@ struct LogicHost
     double regionAt = 0.0;
     std::int64_t cutAt = -1; // >= 0: the region ends here (samples into it)
     bool callsEverywhere = false; // a host that calls the plugin throughout the playback
+    int jitter = 0; // added to the position the host reports at every other block
 };
 
 Engine::Options options()
@@ -154,6 +156,14 @@ double deepestDip (const std::vector<float>& out, std::int64_t from, const Logic
         if (in > 0.0) worst = std::min (worst, std::sqrt (e / in));
     }
     return worst;
+}
+
+/** The largest sample-to-sample step of v (starting at `from`) over [a, b). */
+double maxStep (const std::vector<float>& v, std::int64_t from, std::int64_t a, std::int64_t b)
+{
+    double s = 0.0;
+    for (auto p = a; p < b; ++p) s = std::max (s, double (std::abs (v[std::size_t (p - from)] - v[std::size_t (p - 1 - from)])));
+    return s;
 }
 } // namespace
 
@@ -230,17 +240,83 @@ VM_TEST ("region sync R4: where the edits end under the host's sound, the host's
         // the end of the edits: where they last sound
         auto last = at (6.6);
         while (last > at (6.0) && std::abs (edits[std::size_t (last)]) <= 1.0e-5f) --last;
-        // blocks that end well after it, and one that ends just after it (the crossfade starts in the block before)
-        for (const auto from : { std::int64_t (0), std::int64_t (220) })
-        {
-            const auto out = host.play (from, at (8.0), true);
-            const auto dip = deepestDip (out, from, host, last - at (0.02), last + at (0.03));
-            std::printf ("    check %s, the edits end %d samples into a block: the deepest dip there %.3f (%.1f dB)\n", check ? "on" : "off",
-                         int ((last + 1 - from) % blockSize), dip, 20.0 * std::log10 (std::max (dip, 1.0e-9)));
-            CHECK (dip > 0.5);
-            CHECK (worstOver (out, from, last + at (0.01), at (6.95), [&] (std::int64_t p) { return host.input (p); }) == 0.0);
-        }
+        std::vector<float> in (std::size_t (at (8.0)));
+        for (std::int64_t p = 0; p < at (8.0); ++p) in[std::size_t (p)] = host.input (p);
+        const double steady = std::max (maxStep (in, 0, at (6.6), at (6.7)), maxStep (edits, 0, at (6.3), at (6.4)));
+        // Every block size, with the edits ending at the start of a block (the crossfade then lies wholly in the
+        // block before) or just after it, or well inside it. Logic calls the plugin from 1.4 s on: the playback
+        // starts there or later, so that the first block starts where the alignment wants it.
+        for (const int bs : { 32, 128, 512, 4096 })
+            for (const int off : { 0, 1, 2, 8, 16, 64, 200 })
+            {
+                blockSize = bs;
+                const auto first = at (1.4), from = first + ((last + 1 - off - first) % bs + bs) % bs;
+                const auto out = host.play (from, at (8.0), true);
+                const auto dip = deepestDip (out, from, host, last - at (0.02), last + at (0.03));
+                const auto step = maxStep (out, from, last - at (0.01), last + at (0.01));
+                std::printf ("    check %s, block %4d, the edits end %3d samples into a block: dip %.3f (%.1f dB), step %.2f x steady\n",
+                             check ? "on " : "off", bs, int ((last + 1 - from) % bs), dip, 20.0 * std::log10 (std::max (dip, 1.0e-9)), step / steady);
+                CHECK (dip > 0.5);
+                CHECK (step <= 1.1 * steady);
+                CHECK (worstOver (out, from, last + at (0.01), at (6.95), [&] (std::int64_t p) { return host.input (p); }) == 0.0);
+            }
+        blockSize = 512;
     }
+}
+
+VM_TEST ("region sync R4: a host position that jitters by a sample does not restart the fade-in over edits in host silence (R4-01)")
+{
+    // The last note moved 0.15 s later, into the host's silence after the region, played in place by a host whose
+    // position goes +0 / +1 sample from block to block (seconds only, a play rate other than 1).
+    for (const int jitter : { 0, 1 })
+    {
+        Engine engine (options());
+        LogicHost host (engine, 1);
+        CHECK (transferAndEdit (engine, host, 2.0));
+        if (engine.document().tracks.empty()) return;
+        const auto id = engine.document().tracks.front().id;
+        engine.session().perform ("Move", [&] (Document& d)
+        {
+            auto& note = d.findTrack (id)->notes[4];
+            note.start += 0.15;
+            note.end += 0.15;
+            return RenderRanges();
+        });
+        CHECK (settle (engine));
+        const auto edits = rendered (engine, 0, at (8.0));
+        engine.setHostMatchCheck (false);
+        host.callsEverywhere = true;
+        host.jitter = jitter;
+        const auto out = host.play (at (6.5), at (7.5), false);
+        const auto a = at (7.02), b = at (7.12);
+        const double outRms = rms (out, at (6.5), a, b), editsRms = rms (edits, 0, a, b);
+        const double worst = worstOver (out, at (6.5), a, b, [&] (std::int64_t p) { return edits[std::size_t (p)]; });
+        std::printf ("    jitter %d: edits RMS %.3f, out RMS %.3f, worst difference %.3f\n", jitter, editsRms, outRms, worst);
+        CHECK (outRms > 0.95 * editsRms);
+        CHECK (worst < 0.06); // (a sample's offset of the edits at every other block)
+    }
+}
+
+VM_TEST ("region sync R4: playback started just before a note in place hears its edits after the usual crossfade, not the slow fade-in")
+{
+    // The first note edited too; the host plays the region in place, playback starts 10 ms before it (host silence).
+    Engine engine (options());
+    LogicHost host (engine, 1);
+    CHECK (transferAndEdit (engine, host, 2.0));
+    if (engine.document().tracks.empty()) return;
+    const auto id = engine.document().tracks.front().id;
+    engine.session().perform ("Pitch", [&] (Document& d)
+    {
+        d.findTrack (id)->notes[0].pitchShift = 3.0f;
+        return RenderRanges();
+    });
+    CHECK (settle (engine));
+    const auto edits = rendered (engine, 0, at (3.0));
+    const auto from = at (1.99);
+    const auto out = host.play (from, at (2.2));
+    const double worst = worstOver (out, from, at (2.0) + at (0.003), at (2.1), [&] (std::int64_t p) { return edits[std::size_t (p)]; });
+    std::printf ("    worst difference to the edits from 3 ms into the note: %.6f\n", worst);
+    CHECK (worst < 1.0e-6);
 }
 
 VM_TEST ("region sync R4: a region moved far away from a transfer that started with it is found where it plays (R4-03)")

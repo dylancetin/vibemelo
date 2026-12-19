@@ -559,6 +559,7 @@ private:
     // audio thread only
     juce::HeapBlock<float> scratch;
     int scratchSize = 0;
+    int aheadSize = 0; // samples of the edits and the transferred audio read ahead (see handOverInSilence; in scratch)
     std::int64_t playPos = 0;
     bool renderCut = false; // an offline render that goes on without a jump is cut (see checkHostMatch)
     int slowStartLeft = 0;  // samples left of a playback start's slow fade-in of the edits (see processChunk)
@@ -611,8 +612,13 @@ private:
         std::int64_t nextPos = -1;
         int quietRun = 0, sinceSound = 1 << 30;
         bool handing = false; // the host's sound is let through
-        // the edits and the transferred audio just after the samples handled (no allocation on the audio thread)
-        std::array<float, run> aheadLeft {}, aheadRight {}, aheadReference {};
+        // a crossfade before the edits stop at quietAt: cover is capped by (rampEnd - p) / rampLength over
+        // [rampEnd - rampLength, quietAt) (0 from rampEnd on); it may begin blocks before (timeline samples)
+        std::int64_t quietAt = -1, rampEnd = -1, rampLength = 0;
+        // no hand-over starts before this (the samples ahead were read and none was quiet) ...
+        std::int64_t noStartBefore = -1;
+        const void* noStartSnapshot = nullptr; // ... with this snapshot
+        int historyAt = 0, historyCount = 0; // the ring of the transferred audio before nextPos (in scratch)
     };
     /** Looks for the transferred audio where the host's input starts outside the coverage (see probeMovedAudio;
         audio thread only). */
