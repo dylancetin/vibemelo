@@ -266,11 +266,17 @@ public:
         Hosts that do not call the plugin where the track has no region (Logic) never let it hear a moved region's
         old place. So where the host's input starts after digital silence outside the coverage, its first 2 s are
         compared with the transferred audio at each place where that started after digital silence (a region
-        start): found there, the region was moved (or copied) and the place it was transferred at is reported,
-        with heardAtSeconds where it plays now (not if that place was already found to differ).
+        start; the start of the transferred audio counts as one, R4-03): found there, the region was moved (or
+        copied) and the place it was transferred at is reported, with heardAtSeconds where it plays now (not if
+        that place was already found to differ).
         Under the coverage, where the edits play nothing and the transfer recorded digital silence (around a
         region's edges) while the host plays sound, the host's sound is heard, also with the check off: a moved
-        region played anyway meets the edits without a gap of silence (R2-02).
+        region played anyway meets the edits without a gap of silence (R2-02). Where the edits stop while the
+        host's sound clearly goes on (above -60 dBFS), the crossfade ends where they stop, without a dip (R4-02;
+        it is shorter than 5 ms where the edits stop less than 5 ms into a block, a near switch at a block's start).
+        A playback start in the host's digital silence (also the host's first call after it skipped the track:
+        Logic calls a track only from about half a second before its regions, so "Play Edits Anyway" plays the
+        edits of a moved region's old place only from there) fades the edits in over 20 ms (R4-01).
         An offline render that goes on from matching audio into digital silence (a bounce's tail after the end
         of its range, where the host cut the region) passes the input through there but reports nothing and
         keeps no verdict, also where that tail runs on past other transferred regions' places.
@@ -435,7 +441,7 @@ private:
     bool checkHostMatch (MatchState&, const float* in0, const float* in1, const float* reference, const float* known, int n,
                          std::int64_t pos, bool nonRealtime) noexcept;
     void handOverInSilence (const MixSnapshot&, const float* in0, const float* in1, const float* mixLeft, const float* mixRight,
-                            const float* reference, float* cover, int n, std::int64_t pos) noexcept;
+                            const float* reference, float* cover, float* ceiling, int n, std::int64_t pos) noexcept;
     void probeMovedAudio (const MixSnapshot&, const float* in0, const float* in1, int n, std::int64_t pos) noexcept;
     void reportMismatch (double atSeconds, double heardAtSeconds) noexcept;
 
@@ -553,8 +559,10 @@ private:
     // audio thread only
     juce::HeapBlock<float> scratch;
     int scratchSize = 0;
+    int aheadSize = 0; // samples of the edits and the transferred audio read ahead (see handOverInSilence; in scratch)
     std::int64_t playPos = 0;
     bool renderCut = false; // an offline render that goes on without a jump is cut (see checkHostMatch)
+    int slowStartLeft = 0;  // samples left of a playback start's slow fade-in of the edits (see processChunk)
     std::int64_t lastHostIdlePos = std::numeric_limits<std::int64_t>::min();
     bool wasActive = false;
     float coverState = 0.0f, masterCurrent = -1.0f;
@@ -600,8 +608,17 @@ private:
         handOverInSilence; audio thread only). */
     struct Handover
     {
+        static constexpr int run = 32; // samples: that long quiet (sound) counts
         std::int64_t nextPos = -1;
         int quietRun = 0, sinceSound = 1 << 30;
+        bool handing = false; // the host's sound is let through
+        // a crossfade before the edits stop at quietAt: cover is capped by (rampEnd - p) / rampLength over
+        // [rampEnd - rampLength, quietAt) (0 from rampEnd on); it may begin blocks before (timeline samples)
+        std::int64_t quietAt = -1, rampEnd = -1, rampLength = 0;
+        // no hand-over starts before this (the samples ahead were read and none was quiet) ...
+        std::int64_t noStartBefore = -1;
+        const void* noStartSnapshot = nullptr; // ... with this snapshot
+        int historyAt = 0, historyCount = 0; // the ring of the transferred audio before nextPos (in scratch)
     };
     /** Looks for the transferred audio where the host's input starts outside the coverage (see probeMovedAudio;
         audio thread only). */
