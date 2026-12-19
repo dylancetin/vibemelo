@@ -82,6 +82,12 @@ void VibeMeloProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     theEngine.process (buffer, nullptr, isNonRealtime());
 }
 
+void VibeMeloProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    theEngine.processBypassed();
+    AudioProcessor::processBlockBypassed (buffer, midi);
+}
+
 void VibeMeloProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     if (wrapperType == wrapperType_Standalone) return; // see the class comment
