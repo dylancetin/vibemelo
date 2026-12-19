@@ -126,6 +126,8 @@ struct Engine::MixSnapshot
     std::vector<Reference> references;
     std::vector<std::pair<std::int64_t, std::int64_t>> recorded; // sorted, merged: their material (recorded there)
     std::vector<std::uint8_t> coverageChecked; // per coverage range
+    // per coverage range: bit 0 its start, bit 1 its end is an edge of material (see Engine::processChunk, cover)
+    std::vector<std::uint8_t> coverageMaterialEdges;
     std::uint64_t referenceSerial = 0;         // changes whenever references change (or the check is switched on)
     // where the transferred audio starts after digital silence (region starts), sorted (see probeMovedAudio)
     struct Onset
@@ -300,7 +302,7 @@ void Engine::rebuildSnapshot()
     auto snap = std::make_unique<MixSnapshot>();
     snap->sampleRate = sr;
     const bool anySolo = anyTrackSoloed (doc);
-    std::vector<TimeRange> covered, recorded;
+    std::vector<TimeRange> covered, recorded, materialRanges;
     for (const auto& t : doc.tracks)
     {
         MixSnapshot::Entry e;
@@ -319,7 +321,11 @@ void Engine::rebuildSnapshot()
         // e.g. a note moved past its end) and where audio was taken away (a moved note's old place, deleted audio).
         // Notes in place need nothing more: their audio is material (an analysed note may reach a little past the
         // recorded audio; covering that would cut into the host's audio next to a pass).
-        for (const auto& m : state.materialOnTimeline (t)) covered.push_back (m);
+        for (const auto& m : state.materialOnTimeline (t))
+        {
+            covered.push_back (m);
+            materialRanges.push_back (m);
+        }
         constexpr double pad = 0.01; // more than half the renderer's crossfade: the cover ramp lies outside it
         for (const auto& n : t.notes)
             if (n.start != n.srcStart + t.offset || n.end != n.srcEnd + t.offset)
@@ -365,6 +371,14 @@ void Engine::rebuildSnapshot()
         const auto a = (std::int64_t) std::llround (std::max (0.0, r.start) * sr), b = (std::int64_t) std::llround (r.end * sr);
         if (b <= a) continue;
         snap->coverage.emplace_back (a, b);
+        const auto isEdge = [&] (std::int64_t x, bool start)
+        {
+            return std::any_of (materialRanges.begin(), materialRanges.end(), [&] (const TimeRange& m)
+            {
+                return std::abs ((std::int64_t) std::llround ((start ? std::max (0.0, m.start) : m.end) * sr) - x) <= 1;
+            });
+        };
+        snap->coverageMaterialEdges.push_back (std::uint8_t ((isEdge (a, true) ? 1 : 0) | (isEdge (b, false) ? 2 : 0)));
         snap->coverageChecked.push_back (std::any_of (snap->references.begin(), snap->references.end(), [&] (const MixSnapshot::Reference& x)
         {
             return a < x.offset + (std::int64_t) x.audio->numFrames() && b > x.offset;
@@ -570,6 +584,15 @@ void Engine::workerRun()
             const auto passFrames = (std::int64_t) pass->numFrames();
             const auto frames = std::max (baseAt + baseFrames, passAt + passFrames);
             const auto channels = std::max<std::size_t> ({ 1, job->base != nullptr ? job->base->numChannels() : 0, pass->numChannels() });
+            // A fade the host put at an edge of the pass over earlier material of the same audio (and the silence
+            // beyond it) stays the earlier material (R3-03).
+            PassExtent keep { 0, passFrames };
+            if (job->base != nullptr)
+            {
+                std::vector<SourceRange> baseMaterial;
+                for (const auto& m : job->baseMaterial) baseMaterial.push_back ({ m.start, m.end });
+                keep = trimHostFades (*pass, *job->base, passAt - baseAt, baseMaterial);
+            }
             auto merged = std::make_shared<AudioData>();
             merged->sampleRate = sr;
             merged->channels.assign (channels, std::vector<float> (std::size_t (frames), 0.0f));
@@ -583,13 +606,13 @@ void Engine::workerRun()
                 if (pass->numChannels() > 0)
                 {
                     const auto& src = pass->channels[std::min (c, pass->numChannels() - 1)];
-                    std::copy (src.begin(), src.end(), merged->channels[c].begin() + passAt);
+                    std::copy (src.begin() + keep.from, src.begin() + keep.to, merged->channels[c].begin() + passAt + keep.from);
                 }
             }
             job->audio = std::move (merged);
             job->newOffset = newOffset;
             job->sourceShift = double (baseAt) / sr;
-            job->replaced = { double (passAt) / sr, double (passAt + passFrames) / sr };
+            job->replaced = { double (passAt + keep.from) / sr, double (passAt + keep.to) / sr };
             // Hosts go on rendering a track for a while after its last region (silence): that is no material.
             job->replacedAudible.clear();
             for (const auto& r : audibleRanges (*job->audio, job->replaced.start, job->replaced.end))
@@ -1749,6 +1772,7 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     const std::int64_t playedTo = playPos; // where the last block played up to (the stop fade continues there)
     // plugin: the edited audio and the input are crossfaded linearly over 5 ms wherever one replaces the other
     const float coverStep = float (1.0 / (0.005 * sr));
+    const auto materialInset = (std::int64_t) std::llround (0.008 * sr);
 
     // an offline render that goes on where the last block ended stays cut (see checkHostMatch)
     if (! (nonRealtime && hostPlaying && hostPos == playedTo)) renderCut = false;
@@ -1869,12 +1893,18 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
             // Cover rises over the first 5 ms of a range and falls over its last 5 ms: the crossfade between the
             // input and the edited audio lies wholly inside the range, where the edited audio exists. (At the end
             // of transferred material, e.g. a transfer stopped in the middle of a note, the edited audio stops
-            // dead; a crossfade after the end would fade the input in from silence there.)
-            const auto fillCover = [&] (std::int64_t from, std::int64_t to, const std::pair<std::int64_t, std::int64_t>& range, float level)
+            // dead; a crossfade after the end would fade the input in from silence there.) At an edge of the
+            // material it lies another 8 ms further inside: there the renderer fades a note in (out) from silence
+            // over 8 ms, and the host may have faded its audio in when it started the take (R3-05); the input plays
+            // there instead.
+            const auto fillCover = [&] (std::int64_t from, std::int64_t to, std::size_t range, float level)
             {
+                const auto& r = snap->coverage[range];
+                const auto edges = snap->coverageMaterialEdges[range];
+                const auto first = r.first + ((edges & 1) != 0 ? materialInset : 0), last = r.second - ((edges & 2) != 0 ? materialInset : 0);
                 float* c = cover + done + (from - playPos);
                 for (auto q = from; q < to; ++q)
-                    *c++ = level * std::min ({ 1.0f, float (q - range.first + 1) * coverStep, float (range.second - q) * coverStep });
+                    *c++ = level * std::clamp (std::min (float (q - first + 1) * coverStep, float (last - q) * coverStep), 0.0f, 1.0f);
             };
             auto it = std::partition_point (snap->coverage.begin(), snap->coverage.end(),
                                             [this] (const std::pair<std::int64_t, std::int64_t>& r) { return r.second <= playPos; });
@@ -1894,12 +1924,12 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
                         const int at = int (q - playPos);
                         const bool passThrough = checkHostMatch (m, out0 + done + at, out1 != nullptr ? out1 + done + at : nullptr,
                                                                  reference + at, known + at, int (e - q), q, nonRealtime);
-                        fillCover (q, e, *it, passThrough ? 0.0f : 1.0f);
+                        fillCover (q, e, std::size_t (it - snap->coverage.begin()), passThrough ? 0.0f : 1.0f);
                         q = e;
                     }
                 }
                 else
-                    fillCover (a, b, *it, 1.0f);
+                    fillCover (a, b, std::size_t (it - snap->coverage.begin()), 1.0f);
                 p = b;
             }
             if (comparing)
