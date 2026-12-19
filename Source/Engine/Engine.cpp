@@ -81,6 +81,15 @@ constexpr double mismatchRho = 0.5;         // below this: different audio
 constexpr double mismatchNear = 1.0;        // seconds: a mismatch this close to an acknowledged one is not reported again
 constexpr int mismatchWindows = 2;          // consecutive different windows before the input is passed through ...
 constexpr int matchWindows = 3;             // ... and same windows before the edits are played again
+constexpr double mutedRatio = 1.0e-5;       // the input this far (50 dB) below loud transferred audio: other audio
+// hand-over in recorded silence (see Engine::handOverInSilence)
+constexpr float handoverQuiet = 1.0e-5f;    // |sample| (-100 dBFS): the edits play nothing, nothing was recorded
+constexpr int handoverRun = 32;             // samples: that long quiet before the host's sound is let through
+// moved region found by its content (see Engine::probeMovedAudio)
+constexpr double probeSilenceSeconds = 0.01; // digital silence before a start
+constexpr double probeSeconds = 2.0;         // the longest the host's audio is compared after a start
+constexpr double probeRho = 0.9;             // correlation of the same audio
+constexpr int probeSameWindows = 5;          // windows of the same audio (and none different) before it is found
 } // namespace
 
 // ---- internal types ----------------------------------------------------------------------------
@@ -117,6 +126,13 @@ struct Engine::MixSnapshot
     std::vector<std::pair<std::int64_t, std::int64_t>> recorded; // sorted, merged: their material (recorded there)
     std::vector<std::uint8_t> coverageChecked; // per coverage range
     std::uint64_t referenceSerial = 0;         // changes whenever references change (or the check is switched on)
+    // where the transferred audio starts after digital silence (region starts), sorted (see probeMovedAudio)
+    struct Onset
+    {
+        std::int64_t at = 0;          // timeline sample
+        std::uint32_t reference = 0;  // index into references
+    };
+    std::vector<Onset> onsets;
 };
 
 struct Engine::Audition
@@ -256,6 +272,25 @@ void Engine::notifyHostStateChanged (double nowMs)
     if (hostStateChanged) hostStateChanged();
 }
 
+/** The frames of `audio` where it starts after digital silence (in all channels), sorted. Cached per audio. */
+const std::vector<std::int64_t>& Engine::onsetsOf (const std::shared_ptr<const AudioData>& audio)
+{
+    for (const auto& e : onsetCache)
+        if (e.first == audio) return e.second;
+    std::vector<std::int64_t> starts;
+    const auto silence = std::max<std::int64_t> (1, (std::int64_t) std::llround (probeSilenceSeconds * audio->sampleRate));
+    const auto frames = (std::int64_t) audio->numFrames();
+    std::int64_t zeros = 0;
+    for (std::int64_t i = 0; i < frames; ++i)
+    {
+        const bool sound = std::any_of (audio->channels.begin(), audio->channels.end(), [i] (const auto& c) { return c[std::size_t (i)] != 0.0f; });
+        if (sound && zeros >= silence) starts.push_back (i);
+        zeros = sound ? 0 : zeros + 1;
+    }
+    onsetCache.emplace_back (audio, std::move (starts));
+    return onsetCache.back().second;
+}
+
 void Engine::rebuildSnapshot()
 {
     const auto& state = theSession.state();
@@ -299,9 +334,29 @@ void Engine::rebuildSnapshot()
             && ! extra->material.empty() && extra->sourceFile.isEmpty())
         {
             snap->references.push_back ({ t.audio, (std::int64_t) std::llround (t.offset * sr) });
-            for (const auto& m : state.materialOnTimeline (t)) recorded.push_back (m);
+            const auto& reference = snap->references.back();
+            const auto& starts = onsetsOf (reference.audio);
+            for (const auto& m : state.materialOnTimeline (t))
+            {
+                recorded.push_back (m);
+                // the starts in its material (or shortly before: material begins 50 ms before the audible sound)
+                const auto from = (std::int64_t) std::llround ((m.start - 0.3) * sr) - reference.offset;
+                const auto to = (std::int64_t) std::llround (m.end * sr) - reference.offset;
+                for (auto it = std::lower_bound (starts.begin(), starts.end(), from); it != starts.end() && *it < to; ++it)
+                    snap->onsets.push_back ({ *it + reference.offset, std::uint32_t (snap->references.size() - 1) });
+            }
         }
     }
+    std::sort (snap->onsets.begin(), snap->onsets.end(), [] (const auto& a, const auto& b) { return a.at < b.at; });
+    snap->onsets.erase (std::unique (snap->onsets.begin(), snap->onsets.end(),
+                                     [] (const auto& a, const auto& b) { return a.at == b.at && a.reference == b.reference; }),
+                        snap->onsets.end());
+    if (snap->onsets.size() > std::size_t (Probe::maxCandidates)) snap->onsets.resize (std::size_t (Probe::maxCandidates));
+    // forget the starts of audio that is no longer transferred
+    onsetCache.erase (std::remove_if (onsetCache.begin(), onsetCache.end(), [&] (const auto& e)
+    {
+        return std::none_of (snap->references.begin(), snap->references.end(), [&] (const auto& r) { return r.audio == e.first; });
+    }), onsetCache.end());
     for (const auto& r : mergedRanges (std::move (recorded)))
         snap->recorded.emplace_back ((std::int64_t) std::llround (r.start * sr), (std::int64_t) std::llround (r.end * sr));
     for (const auto& r : mergedRanges (std::move (covered)))
@@ -1182,7 +1237,7 @@ void Engine::setHostMatchCheck (bool on)
     }
 }
 
-std::optional<double> Engine::pendingHostMismatch()
+std::optional<Engine::MismatchPlace> Engine::pendingHostMismatchPlace()
 {
     const auto m = hostMismatch();
     if (m.serial != mismatchPolled)
@@ -1192,12 +1247,16 @@ std::optional<double> Engine::pendingHostMismatch()
         if (matchCheckOn.load() && std::none_of (mismatchAcknowledged.begin(), mismatchAcknowledged.end(), near))
         {
             // the latest is shown (last): a place found again moves to the end, when full the oldest goes
-            const auto same = std::find_if (mismatchPending.begin(), mismatchPending.end(), near);
+            MismatchPlace place { m.atSeconds, m.heardAtSeconds };
+            const auto same = std::find_if (mismatchPending.begin(), mismatchPending.end(), [&] (const MismatchPlace& p) { return near (p.atSeconds); });
             if (same != mismatchPending.end())
+            {
+                if (place.heardAtSeconds < 0.0) place.heardAtSeconds = same->heardAtSeconds; // where it was heard stays known
                 mismatchPending.erase (same);
+            }
             else if (mismatchPending.size() >= 64)
                 mismatchPending.erase (mismatchPending.begin());
-            mismatchPending.push_back (m.atSeconds);
+            mismatchPending.push_back (place);
         }
     }
     if (! matchCheckOn.load()) mismatchPending.clear();
@@ -1205,10 +1264,17 @@ std::optional<double> Engine::pendingHostMismatch()
     return mismatchPending.back();
 }
 
+std::optional<double> Engine::pendingHostMismatch()
+{
+    const auto place = pendingHostMismatchPlace();
+    if (! place.has_value()) return std::nullopt;
+    return place->atSeconds;
+}
+
 void Engine::acknowledgeHostMismatch()
 {
     pendingHostMismatch(); // (takes in a mismatch that is not polled yet)
-    mismatchAcknowledged.insert (mismatchAcknowledged.end(), mismatchPending.begin(), mismatchPending.end());
+    for (const auto& p : mismatchPending) mismatchAcknowledged.push_back (p.atSeconds);
     mismatchPending.clear();
     if (mismatchAcknowledged.size() > 1024)
         mismatchAcknowledged.erase (mismatchAcknowledged.begin(), mismatchAcknowledged.end() - 1024);
@@ -1230,6 +1296,8 @@ void Engine::prepare (double newRate, int maxBlockSize)
     scratch.calloc (std::size_t (scratchSize) * 7);
     matchStates = {};
     matchStream = {};
+    handover = {};
+    probe = {};
     matchCellSamples = std::max<std::int64_t> (1, std::llround (matchCellSeconds * newRate));
     matchWindow = std::max (256, int (std::lround (matchWindowSeconds * newRate)));
     matchLowpass = 1.0 - std::exp (-2.0 * 3.141592653589793 * matchLowpassHz / newRate);
@@ -1392,8 +1460,15 @@ Engine::MatchState& Engine::matchStateFor (std::int64_t cell, std::uint64_t seri
     return *oldest;
 }
 
-void Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, const float* reference, const float* known, int n,
-                             std::int64_t pos) noexcept
+void Engine::reportMismatch (double atSeconds, double heardAtSeconds) noexcept
+{
+    mismatchAt.store (atSeconds, std::memory_order_relaxed);
+    mismatchHeardAt.store (heardAtSeconds, std::memory_order_relaxed);
+    mismatchSerial.fetch_add (1, std::memory_order_release);
+}
+
+bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, const float* reference, const float* known, int n,
+                             std::int64_t pos, bool nonRealtime) noexcept
 {
     auto& s = matchStream;
     if (s.nextPos != pos || s.serial != m.serial)
@@ -1451,26 +1526,190 @@ void Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
                 const double rho = s.sxy / std::sqrt (s.sxx * s.syy);
                 evidence = rho > matchRho ? 1 : (rho < mismatchRho ? -1 : 0);
             }
+            else if (ex < ey * mutedRatio)
+                evidence = -1; // loud transferred audio, next to nothing in the host (moved away, noise before the plugin)
         }
-        if (evidence < 0)
+        if (decisive && nonRealtime && (s.cut || (s.sameSeen && s.differentSinceSame <= 1)))
+        {
+            // An offline render went on from the transferred audio into digital silence: the end of a bounce's
+            // range, whose tail the host renders with the region cut there (R2-04). (The window where it is cut,
+            // and the low-pass's decay after it, may say "different" once.) The input passes through for the rest
+            // of this render, but that is not news (nothing moved), and no verdict is kept for the place.
+            s.cut = true;
+            s.matchRun = s.mismatchRun = 0;
+        }
+        else if (evidence < 0)
         {
             s.matchRun = 0;
+            ++s.differentSinceSame;
             if (++s.mismatchRun >= (decisive ? 1 : mismatchWindows) && ! m.mismatch)
             {
                 m.mismatch = true;
-                mismatchAt.store (double (pos + i) / sr - double (window) / sr, std::memory_order_relaxed);
-                mismatchSerial.fetch_add (1, std::memory_order_release);
+                reportMismatch (double (pos + i) / sr - double (window) / sr, -1.0);
             }
         }
         else if (evidence > 0)
         {
             s.mismatchRun = 0;
+            s.sameSeen = true;
+            s.differentSinceSame = 0;
+            s.cut = false;
             if (++s.matchRun >= matchWindows) m.mismatch = false;
         }
         s.sxx = s.syy = s.sxy = s.recorded = 0.0;
         s.count = 0;
     }
     s.mismatch = m.mismatch;
+    return m.mismatch || s.cut;
+}
+
+void Engine::handOverInSilence (const MixSnapshot& snap, const float* in0, const float* in1, const float* mixLeft, const float* mixRight,
+                                const float* reference, float* cover, int n, std::int64_t pos) noexcept
+{
+    // Under a checked coverage range, where the edits play nothing and the transfer recorded digital silence
+    // (the padding at a region's edges, a gap between regions) but the host plays sound (the region was moved
+    // there and is played anyway, a region placed next to it), the host's sound is heard instead of the silence
+    // (R2-02). Each condition must hold for a little while (a zero crossing is no silence, a sample of sound no
+    // sound); cover then follows over its usual 5 ms ramp. Where the host plays the same digital silence, nothing
+    // changes.
+    auto& h = handover;
+    if (h.nextPos != pos) h = Handover {};
+    h.nextPos = pos + n;
+    auto it = std::partition_point (snap.coverage.begin(), snap.coverage.end(),
+                                    [pos] (const std::pair<std::int64_t, std::int64_t>& r) { return r.second <= pos; });
+    for (int i = 0; i < n; ++i)
+    {
+        const bool quiet = std::abs (reference[i]) <= handoverQuiet && std::abs (mixLeft[i]) <= handoverQuiet
+                           && std::abs (mixRight[i]) <= handoverQuiet;
+        const bool sound = std::abs (in0[i]) > handoverQuiet || (in1 != nullptr && std::abs (in1[i]) > handoverQuiet);
+        h.quietRun = quiet ? std::min (h.quietRun + 1, handoverRun) : 0;
+        h.sinceSound = sound ? 0 : std::min (h.sinceSound + 1, handoverRun);
+        if (h.quietRun < handoverRun || h.sinceSound >= handoverRun) continue;
+        const auto p = pos + i;
+        while (it != snap.coverage.end() && it->second <= p) ++it;
+        if (it != snap.coverage.end() && it->first <= p && snap.coverageChecked[std::size_t (it - snap.coverage.begin())] != 0)
+            cover[i] = 0.0f;
+    }
+}
+
+void Engine::probeMovedAudio (const MixSnapshot& snap, const float* in0, const float* in1, int n, std::int64_t pos) noexcept
+{
+    // A host that calls the plugin only near regions (Logic) never lets it hear the old place of a region moved
+    // far away (R2-01). The moved region is recognised where it is heard instead: where the host's input starts
+    // after digital silence outside the coverage, it is compared (as in checkHostMatch) with the transferred
+    // audio after each place where that started after digital silence. The same audio there: the region was
+    // moved (or copied) there, and its edits stay where it was transferred.
+    auto& pr = probe;
+    if (pr.nextPos != pos || pr.serial != snap.referenceSerial)
+    {
+        pr.active = false;
+        pr.zeros = 0;
+        pr.serial = snap.referenceSerial;
+        pr.found = false;
+    }
+    pr.nextPos = pos + n;
+    const double sr = audioRate.load (std::memory_order_relaxed);
+    const int silence = std::max (1, int (std::lround (probeSilenceSeconds * sr)));
+    const double c = matchLowpass;
+    for (int i = 0; i < n; ++i)
+    {
+        const auto p = pos + i;
+        const float a = in0[i], b = in1 != nullptr ? in1[i] : a;
+        const bool sound = a != 0.0f || b != 0.0f;
+        if (! pr.active && sound && pr.zeros >= silence)
+        {
+            // a start outside the coverage (inside, checkHostMatch judges)
+            const auto it = std::partition_point (snap.coverage.begin(), snap.coverage.end(),
+                                                  [p] (const std::pair<std::int64_t, std::int64_t>& r) { return r.second <= p; });
+            if (it == snap.coverage.end() || it->first > p)
+            {
+                pr.active = true;
+                pr.start = p;
+                pr.count = pr.length = 0;
+                pr.x1 = pr.x2 = pr.sxx = 0.0;
+                pr.live = 0;
+                // not the same place (a region in place that starts before its material), nor the next start of a
+                // region found moved in this playback
+                for (const auto& o : snap.onsets)
+                    if (std::abs (o.at - p) >= silence && ! (pr.found && std::abs (p - o.at - pr.foundShift) < silence))
+                        pr.candidates[std::size_t (pr.live++)] = Probe::Candidate { o.at, o.reference, 0.0, 0.0, 0.0, 0.0, 0, true };
+                if (pr.live == 0) pr.active = false;
+            }
+        }
+        pr.zeros = sound ? 0 : std::min (pr.zeros + 1, silence);
+        if (! pr.active) continue;
+
+        const double x = in1 != nullptr ? 0.5 * (double (a) + double (b)) : double (a);
+        pr.x1 += c * (x - pr.x1);
+        pr.x2 += c * (pr.x1 - pr.x2);
+        pr.sxx += pr.x2 * pr.x2;
+        const auto k = p - pr.start;
+        for (int j = 0; j < pr.live; ++j)
+        {
+            auto& cand = pr.candidates[std::size_t (j)];
+            const auto& r = snap.references[cand.reference];
+            const auto f = cand.at - r.offset + k;
+            double y = 0.0;
+            if (f >= 0 && f < (std::int64_t) r.audio->numFrames())
+            {
+                for (const auto& ch : r.audio->channels) y += double (ch[std::size_t (f)]);
+                y /= double (r.audio->channels.size());
+            }
+            cand.y1 += c * (y - cand.y1);
+            cand.y2 += c * (cand.y1 - cand.y2);
+            cand.syy += cand.y2 * cand.y2;
+            cand.sxy += pr.x2 * cand.y2;
+        }
+        ++pr.length;
+        if (++pr.count < matchWindow) continue;
+
+        // judge the window for each candidate still in the running
+        const double ex = pr.sxx / pr.count;
+        const Probe::Candidate* found = nullptr;
+        for (int j = 0; j < pr.live;)
+        {
+            auto& cand = pr.candidates[std::size_t (j)];
+            const double ey = cand.syy / pr.count;
+            bool other = false;
+            if (std::max (ex, ey) > matchLoud)
+            {
+                if (std::min (ex, ey) > matchLoud)
+                {
+                    const double rho = cand.sxy / std::sqrt (pr.sxx * cand.syy);
+                    if (rho > probeRho) ++cand.same;
+                    else other = true;
+                }
+                else
+                    other = std::min (ex, ey) < std::max (ex, ey) * mutedRatio;
+            }
+            cand.syy = cand.sxy = 0.0;
+            if (other)
+            {
+                cand = pr.candidates[std::size_t (--pr.live)]; // out of the running
+                continue;
+            }
+            if (cand.same >= probeSameWindows && found == nullptr) found = &cand;
+            ++j;
+        }
+        pr.sxx = 0.0;
+        pr.count = 0;
+        if (found != nullptr)
+        {
+            // Not news where the place it was transferred at was already found to play other audio (the host
+            // calls the plugin there too and the move was reported there).
+            const auto cell = found->at / matchCellSamples;
+            const bool known = std::any_of (matchStates.begin(), matchStates.end(), [&] (const MatchState& m)
+            {
+                return m.cell == cell && m.serial == snap.referenceSerial && m.mismatch;
+            });
+            if (! known) reportMismatch (double (found->at) / sr, double (pr.start) / sr);
+            pr.found = true;
+            pr.foundShift = pr.start - found->at;
+            pr.active = false;
+        }
+        else if (pr.live == 0 || pr.length >= (int) std::lround (probeSeconds * sr))
+            pr.active = false;
+    }
 }
 
 void Engine::processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap,
@@ -1568,8 +1807,8 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     const bool active = hostPlaying || local;
     const int fade = std::min (n, 256);
     // the host plays what was transferred? (not while recording: the input is heard then anyway)
-    const bool checking = hostPlaying && ! armed && snap != nullptr && ! snap->references.empty()
-                          && matchCheckOn.load (std::memory_order_relaxed);
+    const bool comparing = hostPlaying && ! armed && snap != nullptr && ! snap->references.empty();
+    const bool checking = comparing && matchCheckOn.load (std::memory_order_relaxed);
     if (active && snap != nullptr)
     {
         const auto cycleFrom = (std::int64_t) std::llround (cycleStart.load (std::memory_order_relaxed) * sr);
@@ -1591,7 +1830,7 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
 
             // which of these samples lie inside the coverage (cover was cleared above)
             const std::int64_t segmentEnd = playPos + segment;
-            if (checking)
+            if (comparing)
             {
                 std::fill_n (reference, segment, 0.0f);
                 std::fill_n (known, segment, 0.0f);
@@ -1634,14 +1873,21 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
                         const auto e = std::min (b, (cell + 1) * matchCellSamples);
                         auto& m = matchStateFor (cell, snap->referenceSerial, q);
                         const int at = int (q - playPos);
-                        checkHostMatch (m, out0 + done + at, out1 != nullptr ? out1 + done + at : nullptr, reference + at, known + at, int (e - q), q);
-                        fillCover (q, e, *it, m.mismatch ? 0.0f : 1.0f);
+                        const bool passThrough = checkHostMatch (m, out0 + done + at, out1 != nullptr ? out1 + done + at : nullptr,
+                                                                 reference + at, known + at, int (e - q), q, nonRealtime);
+                        fillCover (q, e, *it, passThrough ? 0.0f : 1.0f);
                         q = e;
                     }
                 }
                 else
                     fillCover (a, b, *it, 1.0f);
                 p = b;
+            }
+            if (comparing)
+            {
+                const float* in1 = out1 != nullptr ? out1 + done : nullptr;
+                handOverInSilence (*snap, out0 + done, in1, mixL + done, mixR + done, reference, cover + done, int (segment), playPos);
+                if (checking && ! snap->onsets.empty()) probeMovedAudio (*snap, out0 + done, in1, int (segment), playPos);
             }
             playPos += segment;
             done += int (segment);

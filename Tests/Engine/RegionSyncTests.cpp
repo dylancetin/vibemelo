@@ -39,7 +39,8 @@ struct RegionHost
     }
 
     /** Plays [from, to) (whole blocks); returns the output of both channels. */
-    std::vector<std::vector<float>> play (std::int64_t from, std::int64_t to, const std::function<float (std::int64_t)>& input)
+    std::vector<std::vector<float>> play (std::int64_t from, std::int64_t to, const std::function<float (std::int64_t)>& input,
+                                          bool offline = false)
     {
         std::vector<std::vector<float>> out (2);
         int k = 0;
@@ -56,7 +57,7 @@ struct RegionHost
                 buffer.setSample (0, i, input (pos + i));
                 buffer.setSample (1, i, 0.5f * input (pos + i));
             }
-            engine.process (buffer, &h);
+            engine.process (buffer, &h, offline);
             for (int c = 0; c < 2; ++c) out[std::size_t (c)].insert (out[std::size_t (c)].end(), buffer.getReadPointer (c), buffer.getReadPointer (c) + blockSize);
             fakeNow.store (fakeNow.load() + 1000.0 * blockSize / rate);
             if (k % 8 == 0) engine.update();
@@ -260,7 +261,7 @@ VM_TEST ("region sync: an unmoved region plays bit-identical edits with the matc
     Take take;
     CHECK (take.record());
     if (take.id == 0) return;
-    for (const float gain : { 1.0f, 0.25f, 3.0f }) // region gain, a fader before the plugin, a pre-FX gain plugin
+    for (const float gain : { 1.0f, 0.25f, 3.0f, 0.03f }) // region gain, a fader before the plugin, a pre-FX gain plugin
     {
         const auto input = take.shifted (0.0, gain);
         take.engine.setHostMatchCheck (false);
@@ -555,4 +556,175 @@ VM_TEST ("region sync: a mismatch not yet polled when a project is loaded is not
     other.engine.setHostMatchCheck (false);
     other.engine.setHostMatchCheck (true);
     CHECK (! other.engine.pendingHostMismatch().has_value());
+}
+
+VM_TEST ("region sync: an offline bounce that ends inside the material reports nothing, a moved region still is (R2-04)")
+{
+    Take take;
+    CHECK (take.record());
+    if (take.id == 0) return;
+    const auto edited = take.rendered (0, at (1.5));
+
+    // A bounce of 0-0.9 s with the audio tail: the host cuts the region at the end of the range and renders on.
+    const auto end = at (0.9);
+    const auto bounced = [&] (std::int64_t p) { return p < end ? take.original (p) : 0.0f; };
+    auto before = take.engine.hostMismatch().serial;
+    auto out = take.host.play (0, at (2.0), bounced, true);
+    CHECK (take.engine.hostMismatch().serial == before);
+    CHECK (! take.engine.pendingHostMismatch().has_value());
+    CHECK (worstOver (out[0], 0, at (0.05), end - 256, [&] (std::int64_t p) { return edited[std::size_t (p)]; }) < 1.0e-6);
+    CHECK (worstOver (out[0], 0, end + at (0.05), at (2.0), bounced) == 0.0); // the tail: the input (silence)
+
+    // no verdict was kept: a playback from there plays the edits at once (after the fade-in of a playback start)
+    const auto from = at (0.92);
+    out = take.host.play (from, at (1.45), take.shifted (0.0));
+    CHECK (worstOver (out[0], from, from + 256, at (1.45), [&] (std::int64_t p) { return edited[std::size_t (p)]; }) < 1.0e-6);
+    CHECK (take.engine.hostMismatch().serial == before);
+
+    // a bounce that starts in the silence the host plays there is other audio (it did not go on from the transfer)
+    before = take.engine.hostMismatch().serial;
+    take.host.play (at (1.0), at (1.5), bounced, true);
+    CHECK (take.engine.hostMismatch().serial == before + 1);
+
+    // a moved region is found in an offline bounce too
+    Take moved;
+    CHECK (moved.record());
+    if (moved.id == 0) return;
+    before = moved.engine.hostMismatch().serial;
+    const auto away = moved.shifted (2.0);
+    out = moved.host.play (0, at (3.5), away, true);
+    CHECK (moved.engine.hostMismatch().serial == before + 1);
+    CHECK (worstOver (out[0], 0, at (0.06), at (3.49), away) == 0.0);
+
+    // in realtime, a region cut short in the host is news
+    Take cut;
+    CHECK (cut.record());
+    if (cut.id == 0) return;
+    before = cut.engine.hostMismatch().serial;
+    cut.host.play (0, at (1.5), [&] (std::int64_t p) { return p < end ? cut.original (p) : 0.0f; });
+    CHECK (cut.engine.hostMismatch().serial == before + 1);
+    CHECK (std::abs (cut.engine.hostMismatch().atSeconds - 0.9) < 0.05);
+}
+
+VM_TEST ("region sync: edits played anyway meet a moved region without a gap where the transfer recorded silence (R2-02)")
+{
+    Take take;
+    CHECK (take.record());
+    if (take.id == 0) return;
+    // the material ends 50 ms after the last sound (1.5 s): recorded silence the edits play
+    const auto* extra = take.engine.session().trackExtra (take.id);
+    CHECK (extra != nullptr && ! extra->material.empty() && extra->material.back().end > 1.54);
+
+    // moved by +1 s (the host plays its second tone at 1.5-1.76 s), then "Play Edits Anyway"
+    const auto movedInput = take.shifted (1.0);
+    take.host.play (0, at (2.5), movedInput);
+    take.engine.setHostMatchCheck (false);
+    const auto out = take.host.play (0, at (2.5), movedInput);
+
+    // the edits play where they were transferred ...
+    const auto edited = take.rendered (0, at (1.5));
+    CHECK (worstOver (out[0], 0, at (0.05), at (0.33), [&] (std::int64_t p) { return edited[std::size_t (p)]; }) < 1.0e-6);
+    // ... and the host's audio from where they end: no hole of silence, a crossfade of 5 ms once the edits' last
+    // sound (a renderer crossfade after 1.5 s) has stopped
+    CHECK (worstOver (out[0], 0, at (1.51), at (2.5) - blockSize, movedInput) == 0.0);
+    int longest = 0, run = 0;
+    for (auto p = at (1.45); p < at (1.7); ++p) // (the host plays a tone throughout)
+    {
+        run = std::abs (out[0][std::size_t (p)]) < 1.0e-4f ? run + 1 : 0;
+        longest = std::max (longest, run);
+    }
+    std::printf ("    longest silence under the host's sound at the end of the edits: %d samples\n", longest);
+    CHECK (longest < 64);
+
+    // with the check on, the host's sound there is heard at once as well
+    take.engine.setHostMatchCheck (true);
+    const auto checked = take.host.play (at (1.4), at (2.0), movedInput);
+    CHECK (worstOver (checked[0], at (1.4), at (1.51), at (2.0) - blockSize, movedInput) == 0.0);
+}
+
+namespace
+{
+/** A take of `lead` seconds of digital silence before the melody (a region that starts after the playback). */
+std::shared_ptr<AudioData> leadIn (double lead, int tag = 2)
+{
+    auto a = makeAudio (1.5, rate, 1, tag);
+    auto& x = a->channels[0];
+    x.insert (x.begin(), std::size_t (at (lead)), 0.0f);
+    return a;
+}
+} // namespace
+
+VM_TEST ("region sync: a region moved far away (the host never calls the plugin at its old place) is found where it plays (R2-01)")
+{
+    Take take (leadIn (0.3));
+    CHECK (take.record());
+    if (take.id == 0) return;
+
+    // As Logic does: the plugin is called only from half a second before the moved region (6.3 s) on.
+    auto before = take.engine.hostMismatch().serial;
+    const auto far = take.shifted (6.0);
+    auto out = take.host.play (at (5.8), at (8.5), far);
+    CHECK (take.engine.hostMismatch().serial == before + 1); // once, not for each tone
+    CHECK (std::abs (take.engine.hostMismatch().atSeconds - 0.3) < 0.01);
+    CHECK (std::abs (take.engine.hostMismatch().heardAtSeconds - 6.3) < 0.01);
+    CHECK (worstOver (out[0], at (5.8), at (5.8), at (8.5), far) == 0.0); // (dry, outside the coverage)
+    auto pending = take.engine.pendingHostMismatchPlace();
+    CHECK (pending.has_value() && std::abs (pending->atSeconds - 0.3) < 0.01 && std::abs (pending->heardAtSeconds - 6.3) < 0.01);
+
+    // acknowledged, it is not shown again on the next playback, also not one that starts in the middle of it
+    take.engine.acknowledgeHostMismatch();
+    take.host.play (at (5.8), at (8.5), far);
+    take.host.play (at (6.9), at (8.5), far);
+    CHECK (! take.engine.pendingHostMismatch().has_value());
+
+    // other audio there is no news, nor a region in place that starts before its material
+    Take other (leadIn (0.3));
+    CHECK (other.record());
+    if (other.id == 0) return;
+    const auto otherMelody = leadIn (0.3, 5);
+    before = other.engine.hostMismatch().serial;
+    other.host.play (at (5.8), at (8.5), [&] (std::int64_t p)
+    {
+        const auto q = p - at (6.0);
+        return q >= 0 && q < (std::int64_t) otherMelody->numFrames() ? otherMelody->channels[0][std::size_t (q)] : 0.0f;
+    });
+    other.host.play (0, other.length(), other.shifted (0.0));
+    CHECK (other.engine.hostMismatch().serial == before);
+
+    // a host that calls the plugin at the old place too reports the move there, once
+    Take everywhere (leadIn (0.3));
+    CHECK (everywhere.record());
+    if (everywhere.id == 0) return;
+    before = everywhere.engine.hostMismatch().serial;
+    everywhere.host.play (0, at (8.5), everywhere.shifted (6.0));
+    CHECK (everywhere.engine.hostMismatch().serial == before + 1);
+    CHECK (everywhere.engine.hostMismatch().heardAtSeconds < 0.0);
+}
+
+VM_TEST ("region sync: loud transferred audio next to a near-silent host is other audio, both quiet is nothing (R2-01)")
+{
+    Take take;
+    CHECK (take.record());
+    if (take.id == 0) return;
+    // the region moved away, a plugin before VibeMelo adds noise at -80 dBFS (no digital silence)
+    std::mt19937 random (3);
+    std::normal_distribution<float> gauss (0.0f, 1.0e-4f);
+    std::vector<float> noise ((std::size_t) at (1.5));
+    for (auto& v : noise) v = gauss (random);
+    const auto hiss = sampled (noise);
+    const auto before = take.engine.hostMismatch().serial;
+    const auto out = take.host.play (0, at (1.5), hiss);
+    CHECK (take.engine.hostMismatch().serial == before + 1);
+    CHECK (worstOver (out[0], 0, at (0.1), at (1.49), hiss) == 0.0);
+
+    // where the transfer is quiet too (its silent tail; the gaps between tones) nothing is judged: the edits play
+    Take quiet;
+    CHECK (quiet.record());
+    if (quiet.id == 0) return;
+    const auto edited = quiet.rendered (0, at (1.5));
+    const auto beforeQuiet = quiet.engine.hostMismatch().serial;
+    const auto withHiss = [&] (std::int64_t p) { return quiet.original (p) + 0.001f * hiss (p); }; // -140 dBFS
+    const auto played = quiet.host.play (0, at (1.5), withHiss);
+    CHECK (quiet.engine.hostMismatch().serial == beforeQuiet);
+    CHECK (worstOver (played[0], 0, at (0.05), at (0.33), [&] (std::int64_t p) { return edited[std::size_t (p)]; }) < 1.0e-6);
 }

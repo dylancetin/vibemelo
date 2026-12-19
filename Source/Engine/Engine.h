@@ -258,24 +258,53 @@ public:
         verdict is kept per half second of the timeline: a playback that starts there starts with it (while
         playing on, the latest evidence counts). Each place where that starts is reported here; the edits come
         back by themselves where the input matches again (the region was moved back).
+        Where the transferred audio is loud and the host's input is far quieter (more than 50 dB, e.g. the region
+        moved away and a plugin before VibeMelo adds a little noise) that is other audio too; where both are quiet
+        nothing is judged.
+        Hosts that do not call the plugin where the track has no region (Logic) never let it hear a moved region's
+        old place. So where the host's input starts after digital silence outside the coverage, its first 2 s are
+        compared with the transferred audio at each place where that started after digital silence (a region
+        start): found there, the region was moved (or copied) and the place it was transferred at is reported,
+        with heardAtSeconds where it plays now (not if that place was already found to differ).
+        Under the coverage, where the edits play nothing and the transfer recorded digital silence (around a
+        region's edges) while the host plays sound, the host's sound is heard, also with the check off: a moved
+        region played anyway meets the edits without a gap of silence (R2-02).
+        An offline render that goes on from matching audio into digital silence (a bounce's tail after the end
+        of its range, where the host cut the region) passes the input through there but reports nothing and
+        keeps no verdict.
         Limits: there is no check in a session at another sample rate than the transfer; overlapping transferred
         tracks are compared as their sum; the first 20-40 ms of a moved region play the old edits (and 60 ms
         play unedited where it matches again, e.g. at each edge between moved and unmoved parts of a comped take).
         Processing before the plugin that shifts the phase a lot below 1.5 kHz (an all-pass, a chorus) can still
-        be judged as other audio. Any thread. */
+        be judged as other audio. A region cut short in the host is reported only on realtime playback; a moved
+        region is found by its content only if playback reaches its start, and only without noise before the
+        plugin (its start must follow digital silence). Any thread. */
     struct HostMismatch
     {
-        std::uint32_t serial = 0; // counts the places where the input was found to differ
-        double atSeconds = 0.0;   // timeline position of the latest one
+        std::uint32_t serial = 0;     // counts the places where the input was found to differ
+        double atSeconds = 0.0;       // timeline position of the latest one
+        double heardAtSeconds = -1.0; // >= 0: the audio transferred at atSeconds was heard here instead (moved region)
     };
-    HostMismatch hostMismatch() const noexcept { return { mismatchSerial.load(), mismatchAt.load() }; }
+    HostMismatch hostMismatch() const noexcept
+    {
+        const auto serial = mismatchSerial.load();
+        return { serial, mismatchAt.load(), mismatchHeardAt.load() };
+    }
     /** Switches the host match check on (default) or off ("play the edits anyway"). Loading a project switches
         it on again. Message thread. */
     void setHostMatchCheck (bool on);
     bool isHostMatchCheckOn() const noexcept { return matchCheckOn.load(); }
-    /** The place (timeline seconds) of the latest mismatch the user has not acknowledged yet, if the check is
-        on: places found while no editor was open count too, places near one already acknowledged do not (the
-        same moved region found again on the next playback). Message thread. */
+    /** A place where the host plays other audio than was transferred. */
+    struct MismatchPlace
+    {
+        double atSeconds = 0.0;
+        double heardAtSeconds = -1.0; // >= 0: the audio transferred at atSeconds plays here (a moved or copied region)
+    };
+    /** The latest mismatch the user has not acknowledged yet, if the check is on: places found while no editor was
+        open count too, places near one already acknowledged do not (the same moved region found again on the next
+        playback). Message thread. */
+    std::optional<MismatchPlace> pendingHostMismatchPlace();
+    /** pendingHostMismatchPlace()'s atSeconds. Message thread. */
     std::optional<double> pendingHostMismatch();
     /** The user saw the notice (closed it or chose an action): its places are not reported again until a
         project is loaded or the check is switched on again. Message thread. */
@@ -355,6 +384,7 @@ private:
     void timerCallback() override { update(); }
     void documentChanged (const DocumentChange&);
     void rebuildSnapshot();
+    const std::vector<std::int64_t>& onsetsOf (const std::shared_ptr<const AudioData>&);
     void queueMissingAnalyses();
     std::shared_ptr<Job> addJob (std::shared_ptr<Job>);
     void workerRun();
@@ -383,8 +413,12 @@ private:
     void mixSegment (const MixSnapshot&, std::int64_t pos, int n, int offsetInChunk, int chunkLength) noexcept;
     struct MatchState;
     MatchState& matchStateFor (std::int64_t cell, std::uint64_t serial, std::int64_t pos) noexcept;
-    void checkHostMatch (MatchState&, const float* in0, const float* in1, const float* reference, const float* known, int n,
-                         std::int64_t pos) noexcept;
+    bool checkHostMatch (MatchState&, const float* in0, const float* in1, const float* reference, const float* known, int n,
+                         std::int64_t pos, bool nonRealtime) noexcept;
+    void handOverInSilence (const MixSnapshot&, const float* in0, const float* in1, const float* mixLeft, const float* mixRight,
+                            const float* reference, float* cover, int n, std::int64_t pos) noexcept;
+    void probeMovedAudio (const MixSnapshot&, const float* in0, const float* in1, int n, std::int64_t pos) noexcept;
+    void reportMismatch (double atSeconds, double heardAtSeconds) noexcept;
 
     // message thread
     Session theSession;
@@ -412,7 +446,10 @@ private:
     std::vector<std::pair<const void*, std::int64_t>> referenceKey; // see MixSnapshot::referenceSerial
     std::uint64_t referenceSerial = 0;
     std::uint32_t mismatchPolled = 0;             // mismatchSerial seen by pendingHostMismatch
-    std::vector<double> mismatchPending, mismatchAcknowledged; // places (seconds)
+    std::vector<MismatchPlace> mismatchPending;
+    std::vector<double> mismatchAcknowledged; // places (seconds)
+    // per transferred audio: the frames where it starts after digital silence (see probeMovedAudio)
+    std::deque<std::pair<std::shared_ptr<const AudioData>, std::vector<std::int64_t>>> onsetCache;
     int colourIndex = 0;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
 
@@ -473,7 +510,7 @@ private:
     std::atomic<int> hostSigNum { 0 }, hostSigDen { 0 };
     std::atomic<bool> matchCheckOn { true };
     std::atomic<std::uint32_t> mismatchSerial { 0 };
-    std::atomic<double> mismatchAt { 0.0 };
+    std::atomic<double> mismatchAt { 0.0 }, mismatchHeardAt { -1.0 };
     static_assert (std::atomic<double>::is_always_lock_free, "mismatchAt is stored on the audio thread");
     TransferRecorder recorder;
 
@@ -520,10 +557,45 @@ private:
         double recorded = 0.0; // samples of the window where the reference was recorded
         int count = 0;
         int mismatchRun = 0, matchRun = 0;
+        bool sameSeen = false; // a window said "same audio" ...
+        int differentSinceSame = 0; // ... and this many said "different" since
+        bool cut = false;      // an offline render went on from matching audio into digital silence (see checkHostMatch)
         bool mismatch = false; // verdict of the samples just checked
+    };
+    /** Where the edits play nothing and the transfer recorded digital silence, the host's sound is heard (see
+        handOverInSilence; audio thread only). */
+    struct Handover
+    {
+        std::int64_t nextPos = -1;
+        int quietRun = 0, sinceSound = 1 << 30;
+    };
+    /** Looks for the transferred audio where the host's input starts outside the coverage (see probeMovedAudio;
+        audio thread only). */
+    struct Probe
+    {
+        static constexpr int maxCandidates = 64;
+        struct Candidate
+        {
+            std::int64_t at = 0;    // timeline sample where the transferred audio started after silence
+            std::uint32_t reference = 0;
+            double y1 = 0.0, y2 = 0.0, syy = 0.0, sxy = 0.0;
+            int same = 0;
+            bool live = false;
+        };
+        std::int64_t nextPos = -1, start = 0;
+        std::uint64_t serial = 0;
+        int zeros = 0;          // digital silence before nextPos (samples)
+        bool active = false;
+        bool found = false;     // a moved region was found in this playback ...
+        std::int64_t foundShift = 0; // ... moved by this much
+        int length = 0, count = 0, live = 0;
+        double x1 = 0.0, x2 = 0.0, sxx = 0.0;
+        std::array<Candidate, maxCandidates> candidates {};
     };
     std::array<MatchState, 256> matchStates {};
     MatchStream matchStream;
+    Handover handover;
+    Probe probe;
     std::uint64_t matchUse = 0;
     std::int64_t matchCellSamples = 22050;
     int matchWindow = 882;
