@@ -371,8 +371,9 @@ private:
     // application, so the host resigns active; shortly after, the host gets the activation back and, with our view
     // existing, can hand the keyboard focus to it. Only while the host is frontmost (afterClick checked that), and the
     // activation is handed back only while this process is still frontmost: if the user went to another application
-    // in between, or our activation was refused, nothing is pulled to the front. The hand-back is asked once more if
-    // this process is still frontmost after it.
+    // in between, or our activation was refused, nothing is pulled to the front. Our activation may land late: the
+    // hand-back is checked for up to handBackWaitLimit while the host is still frontmost, and asked once more if this
+    // process is still frontmost after it.
     void activationCycle (NSRunningApplication* host)
     {
         if (! isRescueHostApp (host, hostId))
@@ -382,17 +383,37 @@ private:
         rescueLog ("step 3: asked to activate this process (" + juce::String (asked ? "accepted" : "refused") + "), host " + appName (host)
                    + "; frontmost now " + frontmost());
 
-        const juce::Component::SafePointer<juce::Component> safe (&editor);
-        dispatch_after (dispatch_time (DISPATCH_TIME_NOW, (int64_t) (0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        handBackLater (host, hostId, juce::Component::SafePointer<juce::Component> (&editor), handBackFirstCheck, handBackFirstCheck);
+    }
+
+    // Step 3's hand-back, checked (bounded, see handBackDecision) until our activation has landed. Static: the
+    // blocks never touch the Impl (the editor may be closed by then); they keep the host (retained by the block
+    // copy), a copy of hostId and a SafePointer to the editor.
+    static void handBackLater (NSRunningApplication* host, const juce::String& hostIdCopy,
+                               const juce::Component::SafePointer<juce::Component>& safe, double delay, double sinceAsked)
+    {
+        const juce::String id (hostIdCopy);
+        const juce::Component::SafePointer<juce::Component> editorRef (safe);
+        dispatch_after (dispatch_time (DISPATCH_TIME_NOW, (int64_t) (delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if ([host isTerminated]) return;
             NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
-            if (! isOurProcess (front))
+            switch (handBackDecision (isOurProcess (front), isRescueHostApp (front, id), sinceAsked))
             {
-                rescueLog ("step 3: frontmost is " + appName (front) + ", not this process; no hand-back needed");
-                return;
+                case HandBack::wait:
+                    handBackLater (host, id, editorRef, handBackRecheck, sinceAsked + handBackRecheck);
+                    return;
+
+                case HandBack::done:
+                    rescueLog ("step 3: frontmost is " + appName (front) + " after " + juce::String (sinceAsked, 2)
+                               + " s, not this process; no hand-back needed");
+                    return;
+
+                case HandBack::handBack:
+                    break;
             }
             const bool back = activateApplication (host);
-            rescueLog ("step 3: handed the activation back to " + appName (host) + " (" + (back ? "accepted" : "refused") + ")");
+            rescueLog ("step 3: handed the activation back to " + appName (host) + " after " + juce::String (sinceAsked, 2)
+                       + " s (" + (back ? "accepted" : "refused") + ")");
 
             dispatch_after (dispatch_time (DISPATCH_TIME_NOW, (int64_t) (0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if ([host isTerminated]) return;
@@ -402,7 +423,7 @@ private:
                     rescueLog ("step 3: this process is still frontmost; asked " + appName (host) + " again ("
                                + (again ? "accepted" : "refused") + "), frontmost now " + frontmost());
                 }
-                auto* e = safe.getComponent();
+                auto* e = editorRef.getComponent();
                 rescueLog ("after step 3: frontmost " + frontmost() + "; " + (e != nullptr ? describe (*e) : juce::String ("editor closed")));
             });
         });

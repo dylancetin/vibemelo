@@ -323,3 +323,27 @@ VM_TEST ("FocusRescue does nothing away from macOS")
     CHECK (rescue.afterClick (false) == Step::none);
    #endif
 }
+
+VM_TEST ("step 3 hands the activation back only while this process is frontmost, waiting (bounded) for a late activation")
+{
+    // our activation already landed: hand back, at the first check or any later one
+    CHECK (handBackDecision (true, false, handBackFirstCheck) == HandBack::handBack);
+    CHECK (handBackDecision (true, false, handBackWaitLimit) == HandBack::handBack);
+    // the host is still frontmost: our activation may still be in flight; wait, but not past the limit
+    int checks = 0;
+    double t = handBackFirstCheck;
+    while (handBackDecision (false, true, t) == HandBack::wait && checks < 100)
+    {
+        ++checks;
+        t += handBackRecheck;
+    }
+    CHECK (checks >= 4);                                   // checked several times after the first ...
+    CHECK (t <= handBackWaitLimit + 1.0e-9);               // ... the last check no later than the limit
+    CHECK (t + handBackRecheck > handBackWaitLimit);       // ... and as late as it allows
+    CHECK (handBackDecision (false, true, handBackWaitLimit) == HandBack::done);
+    // a late activation that lands within the wait is still handed back
+    CHECK (handBackDecision (true, false, handBackFirstCheck + 2 * handBackRecheck) == HandBack::handBack);
+    // another application (the user went there) or nothing known: never pull anything to the front
+    CHECK (handBackDecision (false, false, handBackFirstCheck) == HandBack::done);
+    CHECK (handBackDecision (false, false, handBackWaitLimit) == HandBack::done);
+}

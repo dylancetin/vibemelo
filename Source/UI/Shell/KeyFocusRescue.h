@@ -226,6 +226,29 @@ private:
     int steps = 0;
 };
 
+/** Step 3, after our process asked to be activated: whether to hand the activation back to the host now. The
+    activation may land late, so this is asked at handBackFirstCheck and then every handBackRecheck seconds until
+    handBackWaitLimit (`sinceAsked`: seconds since the activation was asked for). Only while this process is
+    frontmost is the host activated again; while the host is still frontmost, the wait goes on (bounded); any other
+    frontmost application (the user went there, or nothing is known) ends it without touching anything. */
+enum class HandBack
+{
+    handBack, // this process is frontmost: activate the host again
+    wait,     // the host is still frontmost: our activation may still land; ask again later
+    done      // nothing to do (any more)
+};
+
+constexpr double handBackFirstCheck = 0.25;
+constexpr double handBackRecheck = 0.15;
+constexpr double handBackWaitLimit = 1.0;
+
+inline HandBack handBackDecision (bool ourProcessFrontmost, bool hostFrontmost, double sinceAsked)
+{
+    if (ourProcessFrontmost) return HandBack::handBack;
+    if (hostFrontmost && sinceAsked + handBackRecheck <= handBackWaitLimit + 1.0e-9) return HandBack::wait;
+    return HandBack::done;
+}
+
 inline const char* stepName (KeyFocusRescue::Step s)
 {
     switch (s)
