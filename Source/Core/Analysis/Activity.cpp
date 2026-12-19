@@ -65,13 +65,12 @@ enum class Window
 };
 } // namespace
 
-PassExtent trimHostFades (const AudioData& pass, const AudioData& earlier, std::int64_t offset, const std::vector<SourceRange>& material,
-                          double maxSeconds)
+std::int64_t trimHostFadeOut (const AudioData& pass, const AudioData& earlier, std::int64_t offset, const std::vector<SourceRange>& material,
+                              double maxSeconds)
 {
     const auto frames = (std::int64_t) pass.numFrames();
-    PassExtent whole { 0, frames };
     const double sr = pass.sampleRate;
-    if (frames == 0 || pass.numChannels() == 0 || earlier.numChannels() == 0 || ! (sr > 0.0) || earlier.sampleRate != sr) return whole;
+    if (frames == 0 || pass.numChannels() == 0 || earlier.numChannels() == 0 || ! (sr > 0.0) || earlier.sampleRate != sr) return frames;
     const auto earlierFrames = (std::int64_t) earlier.numFrames();
     const int window = std::max (8, (int) std::lround (0.001 * sr));
     const auto limit = std::min (frames / 2, (std::int64_t) std::llround (maxSeconds * sr));
@@ -112,29 +111,22 @@ PassExtent trimHostFades (const AudioData& pass, const AudioData& earlier, std::
     {
         return std::all_of (pass.channels.begin(), pass.channels.end(), [i] (const std::vector<float>& c) { return c[std::size_t (i)] == 0.0f; });
     };
-    // From one end inwards: a short digital silence, faded copies, then the same audio. Returns the trimmed end, or
-    // the end itself. (A long silence is the host playing silence there, e.g. a region cut short: that stays.)
+    // From the end inwards: a short digital silence, faded copies, then the same audio. (A long silence is the
+    // host playing silence there, e.g. a region that ended before the bypass: that stays.)
     const auto maxSilence = (std::int64_t) std::llround (0.1 * sr);
-    const auto trim = [&] (bool atEnd)
+    std::int64_t zeros = 0;
+    while (zeros <= maxSilence && zeros < limit && silentFrame (frames - 1 - zeros)) ++zeros;
+    if (zeros > maxSilence) return frames;
+    if (zeros > 0 && ! hasMaterial (frames - zeros + offset, frames + offset)) return frames;
+    bool faded = zeros > 0;
+    for (std::int64_t k = zeros; k + window <= limit; k += window)
     {
-        const std::int64_t edge = atEnd ? frames : 0;
-        std::int64_t zeros = 0;
-        while (zeros <= maxSilence && zeros < limit && silentFrame (atEnd ? frames - 1 - zeros : zeros)) ++zeros;
-        if (zeros > maxSilence) return edge;
-        if (zeros > 0 && ! (atEnd ? hasMaterial (frames - zeros + offset, frames + offset) : hasMaterial (offset, zeros + offset))) return edge;
-        bool faded = zeros > 0;
-        for (std::int64_t k = zeros; k + window <= limit; k += window)
-        {
-            const auto a = atEnd ? frames - k - window : k;
-            const auto w = classify (a);
-            if (w == Window::Same) return faded ? (atEnd ? a + window : a) : edge;
-            if (w == Window::Other) break;
-            faded = true;
-        }
-        return edge;
-    };
-    const auto to = trim (true), from = trim (false);
-    if (to - from < window) return whole;
-    return { from, to };
+        const auto a = frames - k - window;
+        const auto w = classify (a);
+        if (w == Window::Same) return faded ? a + window : frames;
+        if (w == Window::Other) break;
+        faded = true;
+    }
+    return frames;
 }
 } // namespace vm

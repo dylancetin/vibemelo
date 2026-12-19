@@ -164,6 +164,7 @@ struct Engine::PassAssembly
     double sampleRate = 0.0;
     int channels = 0;
     std::vector<std::vector<float>> data;
+    bool endedByHostBypass = false; // see TransferRecorder::endPass
 };
 
 struct Engine::Job
@@ -186,6 +187,7 @@ struct Engine::Job
     std::vector<TimeRange> baseMaterial;
     std::shared_ptr<const AudioData> pass;
     double passStart = 0.0; // timeline seconds
+    bool passEndedByHostBypass = false; // its end may be the host's fade-out into its bypass (R3-03)
     double newOffset = 0.0; // results of the merge
     double sourceShift = 0.0;
     TimeRange replaced;     // source time in the merged audio
@@ -594,14 +596,15 @@ void Engine::workerRun()
             const auto passFrames = (std::int64_t) pass->numFrames();
             const auto frames = std::max (baseAt + baseFrames, passAt + passFrames);
             const auto channels = std::max<std::size_t> ({ 1, job->base != nullptr ? job->base->numChannels() : 0, pass->numChannels() });
-            // A fade the host put at an edge of the pass over earlier material of the same audio (and the silence
-            // beyond it) stays the earlier material (R3-03).
-            PassExtent keep { 0, passFrames };
-            if (job->base != nullptr)
+            // Where the host's bypass ended the pass, its fade-out into the bypass over earlier material of the same
+            // audio (and the silence after it) stays the earlier material (R3-03). Nothing else is trimmed: a fade
+            // or a silence the user put at a pass's edge (a region fade or trim, re-transferred) is new audio.
+            auto keepTo = passFrames;
+            if (job->base != nullptr && job->passEndedByHostBypass)
             {
                 std::vector<SourceRange> baseMaterial;
                 for (const auto& m : job->baseMaterial) baseMaterial.push_back ({ m.start, m.end });
-                keep = trimHostFades (*pass, *job->base, passAt - baseAt, baseMaterial);
+                keepTo = trimHostFadeOut (*pass, *job->base, passAt - baseAt, baseMaterial);
             }
             auto merged = std::make_shared<AudioData>();
             merged->sampleRate = sr;
@@ -616,13 +619,13 @@ void Engine::workerRun()
                 if (pass->numChannels() > 0)
                 {
                     const auto& src = pass->channels[std::min (c, pass->numChannels() - 1)];
-                    std::copy (src.begin() + keep.from, src.begin() + keep.to, merged->channels[c].begin() + passAt + keep.from);
+                    std::copy (src.begin(), src.begin() + keepTo, merged->channels[c].begin() + passAt);
                 }
             }
             job->audio = std::move (merged);
             job->newOffset = newOffset;
             job->sourceShift = double (baseAt) / sr;
-            job->replaced = { double (passAt + keep.from) / sr, double (passAt + keep.to) / sr };
+            job->replaced = { double (passAt) / sr, double (passAt + keepTo) / sr };
             // Hosts go on rendering a track for a while after its last region (silence): that is no material.
             job->replacedAudible.clear();
             for (const auto& r : audibleRanges (*job->audio, job->replaced.start, job->replaced.end))
@@ -805,6 +808,7 @@ void Engine::finishTransfer (const std::shared_ptr<Job>& job)
         redo->algorithm = t->algorithm;
         redo->pass = j.pass;
         redo->passStart = j.passStart;
+        redo->passEndedByHostBypass = j.passEndedByHostBypass;
         redo->base = t->audio;
         redo->baseOffset = t->offset;
         if (t->audio != nullptr)
@@ -933,6 +937,7 @@ void Engine::collectRecordedPasses()
         recorder.recycle (e.chunk);
         if (e.endOfPass && assembly != nullptr)
         {
+            assembly->endedByHostBypass = e.endedByHostBypass;
             submitPass (*assembly);
             assembly.reset();
         }
@@ -975,6 +980,7 @@ void Engine::submitPass (PassAssembly& pass)
     job->algorithm = t->algorithm;
     job->pass = std::move (audio);
     job->passStart = double (pass.start) / pass.sampleRate;
+    job->passEndedByHostBypass = pass.endedByHostBypass;
     job->base = t->audio;
     job->baseOffset = t->offset;
     if (t->audio != nullptr)
@@ -1456,6 +1462,18 @@ void Engine::processBypassed() noexcept
 {
     playing.store (false); // the own transport cannot play while the host bypasses the plugin
     dropPlaybackState();
+    // A take goes on after the bypass (the next pass starts where the host is then), but this pass ends here: its
+    // last samples may be the host's fade-out into the bypass (R3-03).
+    int expectedOwner = 0;
+    if (recorderOwner.compare_exchange_strong (expectedOwner, 1, std::memory_order_acquire))
+    {
+        if (recorder.isRecording())
+        {
+            recorder.endPass (true);
+            recordingNow.store (false, std::memory_order_relaxed);
+        }
+        recorderOwner.store (0, std::memory_order_release);
+    }
     const AudioEpoch::ScopedAudioBlock audioBlock (epoch);
     if (const Audition* a = audition.load (std::memory_order_seq_cst))
     {

@@ -1,8 +1,8 @@
 // Seams between transfer passes inside continuous material (R3-03) and the hand-over at the start of the material
-// (R3-05). A host may fade its audio into the plugin at the edges of a pass: Logic fades the input out and then
-// feeds a block of silence when its bypass is switched on in the middle of playback, and starts playback with a
-// short fade. A later pass that ends (or starts) like that over earlier material of the same audio must not put the
-// fade and the silence into the track: the earlier material stays there.
+// (R3-05). Logic fades the plugin's input out and then feeds a block of silence when its bypass is switched on in
+// the middle of playback: a later pass that the bypass ends like that over earlier material of the same audio must
+// not put the fade and the silence into the track (the earlier material stays there). A fade or a silence the user
+// put at a pass's edge (a region's fade or trim, re-transferred) is new audio and replaces the earlier material.
 #include "EngineTestKit.h"
 #include <atomic>
 #include <cstdio>
@@ -85,6 +85,24 @@ struct Host
         }
         engine.update();
     }
+    /** Records a pass of [from, to) that the host's bypass ends: `blocks` blocks bypassed, then (if resumeTo > the
+        end of the bypass) playback goes on un-bypassed with the tone (a new pass). True once it is in the track. */
+    bool transferBypassed (std::int64_t from, std::int64_t to, const std::function<float (std::int64_t)>& input, int blocks,
+                           std::int64_t resumeTo)
+    {
+        engine.setTransferArmed (true);
+        play (from, to, input);
+        for (int k = 0; k < blocks; ++k)
+        {
+            engine.processBypassed();
+            fakeNow.store (fakeNow.load() + blockMs);
+        }
+        engine.update();
+        const auto resume = to + std::int64_t (blocks) * blockSize;
+        if (resumeTo > resume) play (resume, resumeTo, tone);
+        stop();
+        return settle (engine) && engine.document().tracks.size() == 1 && ! engine.document().tracks.front().notes.empty();
+    }
     /** Records one pass of [from, to) with the given input; true once it is in the track. */
     bool transfer (std::int64_t from, std::int64_t to, const std::function<float (std::int64_t)>& input)
     {
@@ -111,6 +129,16 @@ std::function<float (std::int64_t)> hostFaded (std::int64_t from, std::int64_t t
         if (fadeOutLength > 0) g = std::min (g, float (to - silenceAfter - p) / float (fadeOutLength));
         return std::clamp (g, 0.0f, 1.0f) * tone (p);
     };
+}
+
+/** Largest difference of the track's audio (from the transfers) to want(p) over the timeline samples [a, b). */
+double worstMerged (const Engine& engine, std::int64_t a, std::int64_t b, const std::function<float (std::int64_t)>& want)
+{
+    const auto& t = engine.document().tracks.front();
+    const auto& x = t.audio->channels[0];
+    double worst = 0.0;
+    for (auto p = a; p < b; ++p) worst = std::max (worst, double (std::abs (x[std::size_t (p - at (t.offset))] - want (p))));
+    return worst;
 }
 
 double worstAgainstTone (const std::vector<float>& out, std::int64_t from, std::int64_t a, std::int64_t b, std::int64_t* where = nullptr)
@@ -211,55 +239,75 @@ VM_TEST ("pass seams: passes that meet or overlap inside one sustained note play
     checkSeamless (meeting, host2, at (0.6), at (2.4), "passes that meet");
 }
 
-VM_TEST ("pass seams: a pass that the host ends with a fade and silence over earlier material leaves no hole (R3-03)")
+VM_TEST ("pass seams: a pass that the host's bypass ends with a fade and silence over earlier material leaves no hole (R3-03)")
 {
     // R3-03 in Logic: bypass switched on in the middle of a take: the input fades out over ~18 ms, then a block of
-    // digital silence (~24 ms) is recorded before the host stops calling. The earlier pass has the same audio there.
+    // digital silence (~24 ms) is recorded before the host bypasses the plugin. The earlier pass has the same audio
+    // there. The bypass is switched off again a few blocks later (a new pass from there).
     Engine engine (hostedOptions());
     Host host (engine);
     CHECK (host.transfer (at (0.5), at (2.5), tone));
-    const auto passEnd = at (1.7);
-    CHECK (host.transfer (at (1.2), passEnd, hostFaded (at (1.2), passEnd, 800, 1060)));
-    {
-        const auto& t = engine.document().tracks.front();
-        const auto* extra = engine.session().trackExtra (t.id);
-        CHECK (extra != nullptr && extra->material.size() == 1);
-        // the merged audio holds the earlier pass's tone where the later one faded out
-        const auto& x = t.audio->channels[0];
-        double worst = 0.0;
-        for (auto p = passEnd - 2000; p < passEnd + 200; ++p)
-            worst = std::max (worst, double (std::abs (x[std::size_t (p - at (t.offset))] - tone (p))));
-        std::printf ("    merged audio around the faded end of the later pass: worst difference to the tone %.6f\n", worst);
-        CHECK (worst < 1.0e-5);
-    }
+    const auto passStart = at (1.2), passEnd = passStart + 43 * blockSize;
+    CHECK (host.transferBypassed (passStart, passEnd, hostFaded (passStart, passEnd, 800, 1060), 6, at (2.2)));
+    const auto* extra = engine.session().trackExtra (engine.document().tracks.front().id);
+    CHECK (extra != nullptr && extra->material.size() == 1);
+    // the merged audio holds the earlier pass's tone where the later one faded out
+    const double worst = worstMerged (engine, passEnd - 2000, passEnd + 6 * blockSize + 200, tone);
+    std::printf ("    merged audio around the faded end of the later pass: worst difference to the tone %.6f\n", worst);
+    CHECK (worst < 1.0e-5);
     checkSeamless (engine, host, at (0.6), at (2.4), "faded end");
-
-    // the same at the start of a pass (the host fades in when the bypass is switched off again)
-    Engine starting (hostedOptions());
-    Host host2 (starting);
-    CHECK (host2.transfer (at (0.5), at (2.5), tone));
-    CHECK (host2.transfer (at (1.2), at (1.7), hostFaded (at (1.2), at (1.7), 0, 0, 600, 300)));
-    checkSeamless (starting, host2, at (0.6), at (2.4), "faded start");
 }
 
-VM_TEST ("pass seams: a later pass of other audio still replaces the earlier one up to its end")
+VM_TEST ("pass seams: a fade or a trim the user put at a pass's edge, re-transferred over earlier material, is kept (R3-03)")
+{
+    // e.g. a region fade added in the host after the transfer, the locators set to the region, transferred again:
+    // the pass's edges are the region's edges. Only a pass that the host's bypass ended loses its faded end.
+    struct Case
+    {
+        const char* what;
+        int fadeOut, silenceAfter, fadeIn, silenceBefore;
+        bool bypassed;
+    };
+    const int ms = int (rate / 1000.0);
+    const Case cases[] = {
+        { "fade-out of 10 ms", 10 * ms, 0, 0, 0, false },
+        { "fade-out of 50 ms, then silence", 50 * ms, 20 * ms, 0, 0, false },
+        { "fade-out of 200 ms, then silence", 200 * ms, 20 * ms, 0, 0, false },
+        { "fade-in of 10 ms", 0, 0, 10 * ms, 0, false },
+        { "fade-in of 100 ms after silence", 0, 0, 100 * ms, 10 * ms, false },
+        { "start trimmed (60 ms of silence)", 0, 0, 0, 60 * ms, false },
+        { "end cut short (80 ms of silence)", 0, 80 * ms, 0, 0, false },
+        { "fade-in of 50 ms, the pass ended by the bypass", 0, 0, 50 * ms, 0, true },
+    };
+    for (const auto& c : cases)
+    {
+        Engine engine (hostedOptions());
+        Host host (engine);
+        CHECK (host.transfer (at (0.5), at (2.5), tone));
+        const auto passStart = at (1.0), passEnd = passStart + 86 * blockSize;
+        const auto input = hostFaded (passStart, passEnd, c.fadeOut, c.silenceAfter, c.fadeIn, c.silenceBefore);
+        CHECK (c.bypassed ? host.transferBypassed (passStart, passEnd, input, 4, 0) : host.transfer (passStart, passEnd, input));
+        const double worst = worstMerged (engine, passStart, passEnd, input);
+        std::printf ("    %s: worst difference of the merged audio to the later pass %.6f\n", c.what, worst);
+        CHECK (worst < 1.0e-6);
+    }
+}
+
+VM_TEST ("pass seams: a later pass of other audio that the bypass ends still replaces the earlier one up to its end")
 {
     // Only a faded copy of the earlier audio is left out: other audio that fades out replaces the earlier pass.
     Engine engine (hostedOptions());
     Host host (engine);
     CHECK (host.transfer (at (0.5), at (2.5), tone));
     const auto other = [] (std::int64_t p) { return signalAt (5, p); };
-    const auto passEnd = at (1.7);
+    const auto passStart = at (1.2), passEnd = passStart + 43 * blockSize;
     const auto faded = [&] (std::int64_t p)
     {
         if (p >= passEnd - 1060) return 0.0f;
         return std::min (1.0f, float (passEnd - 1060 - p) / 800.0f) * other (p);
     };
-    CHECK (host.transfer (at (1.2), passEnd, faded));
-    const auto& t = engine.document().tracks.front();
-    const auto& x = t.audio->channels[0];
-    double worst = 0.0;
-    for (auto p = at (1.25); p < passEnd; ++p) worst = std::max (worst, double (std::abs (x[std::size_t (p - at (t.offset))] - faded (p))));
+    CHECK (host.transferBypassed (passStart, passEnd, faded, 4, 0));
+    const double worst = worstMerged (engine, at (1.25), passEnd, faded);
     std::printf ("    other audio: worst difference of the merged audio to the later pass %.6f\n", worst);
     CHECK (worst < 1.0e-6);
 }

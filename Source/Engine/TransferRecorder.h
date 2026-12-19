@@ -39,6 +39,7 @@ public:
         int numChannels = 0;
         double sampleRate = 0.0;
         bool endOfPass = false;
+        bool endedByHostBypass = false; // (with endOfPass) the host bypassed the plugin there (see endPass)
         std::uint64_t passId = 0;       // which pass this belongs to (see lastPassId())
     };
 
@@ -49,8 +50,9 @@ public:
         timeline zero are dropped. Never allocates; if the message thread could not keep up with supplying
         chunks, audio is dropped and overflowed() becomes true. */
     void record (const float* const* input, int numChannels, int numFrames, std::int64_t timelineSample, double sampleRate) noexcept;
-    /** Audio thread. Ends the current pass, if any. */
-    void endPass() noexcept;
+    /** Audio thread. Ends the current pass, if any. byHostBypass: the host bypasses the plugin from here on
+        (the pass's last samples may be the host's fade-out into that, see trimHostFadeOut). */
+    void endPass (bool byHostBypass = false) noexcept;
     /** Any thread. */
     bool isRecording() const noexcept { return active.load (std::memory_order_relaxed); }
     bool overflowed() const noexcept { return overflow.load (std::memory_order_relaxed); }
@@ -69,7 +71,7 @@ private:
     static constexpr int queueSize = 64;
     Chunk* takeSpare() noexcept;
     bool push (const Event&) noexcept;
-    void flush (bool endOfPass) noexcept;
+    void flush (bool endOfPass, bool byHostBypass = false) noexcept;
 
     juce::AbstractFifo spareFifo { queueSize }, eventFifo { queueSize };
     std::array<Chunk*, queueSize> spare {};
