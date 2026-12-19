@@ -352,6 +352,53 @@ void checkHarmless (Take& take)
     }
 }
 
+/** Seconds of the samples [a, b) of out that are not exactly what the host played with the check off, counting
+    only where the input is louder than -40 dBFS (the room tone between phrases may pass through until the next one). */
+double uneditedSeconds (const std::vector<float>& out, const std::vector<float>& unchecked, const std::vector<float>& input, std::int64_t a,
+                        std::int64_t b)
+{
+    std::int64_t n = 0;
+    for (auto p = a; p < b; ++p)
+        if (std::abs (input[std::size_t (p)]) > 0.01f && out[std::size_t (p)] != unchecked[std::size_t (p)]) ++n;
+    return double (n) / rate;
+}
+
+/** For each harmless change: once the input passes through after a move, the edits come back for the audio in
+    place with that change (R3-06): in one playback where the take's first part (up to `split`) is moved by 0.21 s
+    and the rest is in place (a comped take), and on the playback after the region was moved away and back. */
+void checkReturnsAfterMove (Take& take, std::int64_t split)
+{
+    std::vector<float> x ((std::size_t) take.length());
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = take.original ((std::int64_t) i);
+    const auto end = (std::int64_t) take.melody->numFrames();
+    for (auto& [name, changed] : harmlessChanges (x))
+    {
+        const auto input = sampled (changed);
+        take.engine.setHostMatchCheck (false);
+        const auto unchecked = take.host.play (0, take.length(), input);
+        take.engine.setHostMatchCheck (true);
+
+        take.engine.prepare (rate, blockSize); // (forget the verdicts)
+        auto before = take.engine.hostMismatch().serial;
+        const auto comped = [&] (std::int64_t p) { return p < split ? take.original (p - at (0.21)) : input (p); };
+        const auto out = take.host.play (0, take.length(), comped);
+        const bool found = take.engine.hostMismatch().serial > before;
+        const double afterMoved = uneditedSeconds (out[0], unchecked[0], changed, split, end);
+
+        take.engine.prepare (rate, blockSize);
+        before = take.engine.hostMismatch().serial;
+        take.host.play (0, take.length(), take.shifted (2.0));
+        const bool foundAway = take.engine.hostMismatch().serial > before;
+        const auto back = take.host.play (0, take.length(), input);
+        const double moved = uneditedSeconds (back[0], unchecked[0], changed, 0, end);
+        std::printf ("    %s: unedited sound in place after the moved part %.3f s, after moving back %.3f s\n", name, afterMoved, moved);
+        CHECK (found && foundAway);
+        // (the edits come back after 80 ms of the same audio: a little more where a note starts with a glide)
+        CHECK (afterMoved < 0.2);
+        CHECK (moved < 0.2);
+    }
+}
+
 /** The take played with its polarity flipped is other audio: reported, and passed through after the detection
     (a moved sustained vowel correlates with the original by about cos(phase), so |correlation| would call
     stretches of a moved region the same audio). */
@@ -387,6 +434,14 @@ VM_TEST ("region sync: a sample of delay, a little noise or a low cut are the sa
     CHECK (take.engine.hostMismatch().serial == before + 1);
     CHECK (worstOver (out[0], 0, at (0.1), at (1.79), nudged) == 0.0);
     checkPolarityFlipPassesThrough (take);
+}
+
+VM_TEST ("region sync: after a move, the edits come back for audio in place with a sample of delay, a little noise or a low cut (R3-06)")
+{
+    Take take (breathyMelody());
+    CHECK (take.record());
+    if (take.id == 0) return;
+    checkReturnsAfterMove (take, at (0.84));
 }
 
 VM_TEST ("region sync: the real vocal replayed with small changes is the same audio, moved it is not (needs the test vocal)")
@@ -427,6 +482,7 @@ VM_TEST ("region sync: the real vocal replayed with small changes is the same au
     std::printf ("    moved by 0.21 s: %.1f %% of the singing passes through\n", loud > 0 ? 100.0 * double (through) / double (loud) : 0.0);
     CHECK (loud > 0 && double (through) > 0.8 * double (loud));
     checkPolarityFlipPassesThrough (take);
+    checkReturnsAfterMove (take, at (5.9));
 
     // The phrase at 3.9-5.9 s moved 0.4 s later into the breath gap after it (5.95-6.55 s): digital silence where
     // it was, the rest of the take in place. The moved phrase passes through, it does not play the old place's edits.
@@ -812,4 +868,124 @@ VM_TEST ("region sync: a place heard elsewhere and then found to differ in place
     take.host.play (0, at (2.5), take.shifted (0.2)); // moved back over its old place: other audio there
     pending = take.engine.pendingHostMismatchPlace();
     CHECK (pending.has_value() && std::abs (pending->atSeconds - 0.3) < 1.0 && pending->heardAtSeconds < 0.0);
+}
+
+namespace
+{
+/** The take as a host plays it time-stretched by `factor` from its start (linear interpolation), e.g. a host's
+    elastic audio switched on for the track without moving anything (R3-06: about 0.4 % longer). */
+std::function<float (std::int64_t)> stretched (const Take& take, double factor)
+{
+    return [&take, factor] (std::int64_t p)
+    {
+        const double x = double (p) / factor;
+        const auto i = (std::int64_t) std::floor (x);
+        const auto f = float (x - double (i));
+        return take.original (i) * (1.0f - f) + take.original (i + 1) * f;
+    };
+}
+
+/** Samples of out (from `from`) in [a, b) that are not exactly the input. */
+std::int64_t notInput (const std::vector<float>& out, std::int64_t from, std::int64_t a, std::int64_t b, const std::function<float (std::int64_t)>& input)
+{
+    std::int64_t n = 0;
+    for (auto p = a; p < b; ++p) n += out[std::size_t (p - from)] != input (p) ? 1 : 0;
+    return n;
+}
+} // namespace
+
+VM_TEST ("region sync: audio the host stretches throughout passes through once found, without switching back and forth (R3-06)")
+{
+    const auto path = vocalPath();
+    std::shared_ptr<AudioData> audio = breathyMelody();
+    if (! path.empty())
+    {
+        juce::String error;
+        const auto file = loadAudioFile (juce::File (path), error);
+        if (file != nullptr && file->sampleRate == rate)
+        {
+            audio = std::make_shared<AudioData>();
+            audio->sampleRate = rate;
+            const auto frames = std::min<std::size_t> (file->numFrames(), (std::size_t) at (20.0));
+            audio->channels.assign (1, std::vector<float> (frames, 0.0f));
+            for (const auto& ch : file->channels)
+                for (std::size_t i = 0; i < frames; ++i) audio->channels[0][i] += ch[i] / float (file->channels.size());
+        }
+    }
+    std::printf ("    %s\n", path.empty() ? "synthetic take (no test vocal)" : "the test vocal");
+    Take take (audio);
+    CHECK (take.record());
+    if (take.id == 0) return;
+    const auto input = stretched (take, 1.004);
+    const auto end = (std::int64_t) audio->numFrames();
+    for (const bool offline : { true, false })
+    {
+        take.engine.prepare (rate, blockSize); // (forget the verdicts)
+        const auto before = take.engine.hostMismatch().serial;
+        const auto out = take.host.play (0, end, input, offline);
+        const auto reports = take.engine.hostMismatch().serial - before;
+        // where it is first found, and how much of the rest is not the host's audio
+        std::int64_t found = end; // from here on 0.2 s of the input
+        for (std::int64_t p = 0; p + at (0.2) < end && found == end; p += 64)
+            if (notInput (out[0], 0, p, p + at (0.2), input) == 0) found = p;
+        {
+            std::string spans;
+            for (std::int64_t a = 0; a < end; a += at (1.0))
+                spans += " " + std::to_string (notInput (out[0], 0, a, std::min (end, a + at (1.0)), input) * 1000 / at (1.0));
+            std::printf ("    not the input per second (per mille):%s\n", spans.c_str());
+        }
+        const auto after = found + at (0.05);
+        const auto rest = after < end ? notInput (out[0], 0, after, end, input) : 0;
+        std::printf ("    %s: found at %.3f s, %u report(s); after it %.3f %% of the samples are not the input\n", offline ? "offline" : "realtime",
+                     double (found) / rate, unsigned (reports), after < end ? 100.0 * double (rest) / double (end - after) : 0.0);
+        CHECK (found < at (2.0));
+        CHECK (rest <= at (0.01)); // (no stretch plays the edits again)
+        CHECK (reports >= 1 && reports <= 2);
+    }
+    // the next playback passes it through from its start
+    const auto again = take.host.play (at (1.0), at (3.0), input, true);
+    CHECK (notInput (again[0], at (1.0), at (1.0), at (3.0), input) == 0);
+    // not stretched any more: the edits come back
+    const auto back = take.host.play (0, at (3.0), take.shifted (0.0), true);
+    const auto edited = take.rendered (at (1.0), at (3.0));
+    CHECK (worstOver (back[0], 0, at (1.0), at (3.0), [&] (std::int64_t p) { return edited[std::size_t (p - at (1.0))]; }) < 1.0e-6);
+}
+
+VM_TEST ("region sync: clear sound in the host where the transfer recorded only room tone is other audio (R3-06)")
+{
+    Take take (breathyMelody()); // room tone at -66 dBFS between the tones
+    CHECK (take.record());
+    if (take.id == 0) return;
+    // the host plays a loud burst over the first gap (0.34-0.42 s) and the take otherwise
+    const auto burst = [&] (std::int64_t p)
+    {
+        if (p >= at (0.35) && p < at (0.41)) return 0.3f * float (std::sin (0.04 * double (p)));
+        return take.original (p);
+    };
+    const auto before = take.engine.hostMismatch().serial;
+    const auto out = take.host.play (0, at (1.5), burst, true);
+    CHECK (take.engine.hostMismatch().serial > before);
+    std::printf ("    burst: %lld of its samples after the first 45 ms are not the input\n",
+                 (long long) notInput (out[0], 0, at (0.395), at (0.41), burst));
+    CHECK (notInput (out[0], 0, at (0.395), at (0.41), burst) == 0);
+}
+
+VM_TEST ("region sync: several places found between two polls are all counted, the earliest is named (R3-06)")
+{
+    Take take;
+    CHECK (take.record());
+    if (take.id == 0) return;
+    // two separate playbacks, each over a moved place, with no poll in between
+    const auto away = take.shifted (2.0);
+    take.host.play (at (1.1), at (1.5), away);
+    take.host.play (0, at (0.4), away);
+    const auto pending = take.engine.pendingHostMismatchPlace();
+    CHECK (pending.has_value());
+    if (! pending.has_value()) return;
+    std::printf ("    %d places, first at %.3f s, latest at %.3f s\n", pending->places, pending->firstAtSeconds, pending->atSeconds);
+    CHECK (pending->places == 2);
+    CHECK (pending->firstAtSeconds < 0.1);
+    CHECK (pending->atSeconds < 0.1); // the latest found
+    take.engine.acknowledgeHostMismatch();
+    CHECK (! take.engine.pendingHostMismatchPlace().has_value());
 }

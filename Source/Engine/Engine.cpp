@@ -79,8 +79,18 @@ constexpr double matchSilent = 1.0e-10;     // mean square (-100 dBFS): this qui
 constexpr double matchRho = 0.8;            // |correlation| above this: the same audio (gain and polarity do not matter)
 constexpr double mismatchRho = 0.5;         // below this: different audio
 constexpr double mismatchNear = 1.0;        // seconds: a mismatch this close to an acknowledged one is not reported again
-constexpr int mismatchWindows = 2;          // consecutive different windows before the input is passed through ...
-constexpr int matchWindows = 3;             // ... and same windows before the edits are played again
+constexpr int mismatchWindows = 2;          // consecutive different windows before the input is passed through
+// Where the input passes through, same windows bring the edits back only if the input's lag against the
+// transferred audio (the peak of their cross-correlation) stays put: a fixed change (a delay, a filter, noise)
+// keeps it where it is, audio the host stretches (Logic's Flex) drifts through it. A stretched sustained vowel
+// correlates well wherever it is a whole number of periods late, which without this would switch back and forth (R3-06).
+// (A low cut leads a low note by up to ~0.5 ms, and by less as the note rises: its lag moves a little too.)
+constexpr int returnWindows = 4;            // same windows in a row ...
+constexpr double returnLagRange = 5.0e-4;   // seconds: ... whose peak lag lies inside +- this ...
+constexpr double returnLagDrift = 7.0e-5;   // seconds: ... and moves by at most this much across them
+                                            // (a stretch by 0.4 % moves it by 8e-5 s per window, 2.4e-4 s across them)
+constexpr double loudOverQuiet = 1.0e-4;    // the input 40 dB above what was recorded ...
+constexpr double loudInput = 1.0e-4;        // ... and above -40 dBFS (mean square): other audio
 constexpr double mutedRatio = 1.0e-5;       // the input this far (50 dB) below loud transferred audio: other audio
 // hand-over in recorded silence (see Engine::handOverInSilence)
 constexpr float handoverQuiet = 1.0e-5f;    // |sample| (-100 dBFS): the edits play nothing, nothing was recorded
@@ -126,6 +136,8 @@ struct Engine::MixSnapshot
     std::vector<Reference> references;
     std::vector<std::pair<std::int64_t, std::int64_t>> recorded; // sorted, merged: their material (recorded there)
     std::vector<std::uint8_t> coverageChecked; // per coverage range
+    // per coverage range: bit 0 its start, bit 1 its end is an edge of material (see Engine::processChunk, cover)
+    std::vector<std::uint8_t> coverageMaterialEdges;
     std::uint64_t referenceSerial = 0;         // changes whenever references change (or the check is switched on)
     // where the transferred audio starts after digital silence (region starts), sorted (see probeMovedAudio)
     struct Onset
@@ -152,6 +164,7 @@ struct Engine::PassAssembly
     double sampleRate = 0.0;
     int channels = 0;
     std::vector<std::vector<float>> data;
+    bool endedByHostBypass = false; // see TransferRecorder::endPass
 };
 
 struct Engine::Job
@@ -174,6 +187,7 @@ struct Engine::Job
     std::vector<TimeRange> baseMaterial;
     std::shared_ptr<const AudioData> pass;
     double passStart = 0.0; // timeline seconds
+    bool passEndedByHostBypass = false; // its end may be the host's fade-out into its bypass (R3-03)
     double newOffset = 0.0; // results of the merge
     double sourceShift = 0.0;
     TimeRange replaced;     // source time in the merged audio
@@ -300,7 +314,7 @@ void Engine::rebuildSnapshot()
     auto snap = std::make_unique<MixSnapshot>();
     snap->sampleRate = sr;
     const bool anySolo = anyTrackSoloed (doc);
-    std::vector<TimeRange> covered, recorded;
+    std::vector<TimeRange> covered, recorded, materialRanges;
     for (const auto& t : doc.tracks)
     {
         MixSnapshot::Entry e;
@@ -319,7 +333,11 @@ void Engine::rebuildSnapshot()
         // e.g. a note moved past its end) and where audio was taken away (a moved note's old place, deleted audio).
         // Notes in place need nothing more: their audio is material (an analysed note may reach a little past the
         // recorded audio; covering that would cut into the host's audio next to a pass).
-        for (const auto& m : state.materialOnTimeline (t)) covered.push_back (m);
+        for (const auto& m : state.materialOnTimeline (t))
+        {
+            covered.push_back (m);
+            materialRanges.push_back (m);
+        }
         constexpr double pad = 0.01; // more than half the renderer's crossfade: the cover ramp lies outside it
         for (const auto& n : t.notes)
             if (n.start != n.srcStart + t.offset || n.end != n.srcEnd + t.offset)
@@ -365,6 +383,14 @@ void Engine::rebuildSnapshot()
         const auto a = (std::int64_t) std::llround (std::max (0.0, r.start) * sr), b = (std::int64_t) std::llround (r.end * sr);
         if (b <= a) continue;
         snap->coverage.emplace_back (a, b);
+        const auto isEdge = [&] (std::int64_t x, bool start)
+        {
+            return std::any_of (materialRanges.begin(), materialRanges.end(), [&] (const TimeRange& m)
+            {
+                return std::abs ((std::int64_t) std::llround ((start ? std::max (0.0, m.start) : m.end) * sr) - x) <= 1;
+            });
+        };
+        snap->coverageMaterialEdges.push_back (std::uint8_t ((isEdge (a, true) ? 1 : 0) | (isEdge (b, false) ? 2 : 0)));
         snap->coverageChecked.push_back (std::any_of (snap->references.begin(), snap->references.end(), [&] (const MixSnapshot::Reference& x)
         {
             return a < x.offset + (std::int64_t) x.audio->numFrames() && b > x.offset;
@@ -570,6 +596,16 @@ void Engine::workerRun()
             const auto passFrames = (std::int64_t) pass->numFrames();
             const auto frames = std::max (baseAt + baseFrames, passAt + passFrames);
             const auto channels = std::max<std::size_t> ({ 1, job->base != nullptr ? job->base->numChannels() : 0, pass->numChannels() });
+            // Where the host's bypass ended the pass, its fade-out into the bypass over earlier material of the same
+            // audio (and the silence after it) stays the earlier material (R3-03). Nothing else is trimmed: a fade
+            // or a silence the user put at a pass's edge (a region fade or trim, re-transferred) is new audio.
+            auto keepTo = passFrames;
+            if (job->base != nullptr && job->passEndedByHostBypass)
+            {
+                std::vector<SourceRange> baseMaterial;
+                for (const auto& m : job->baseMaterial) baseMaterial.push_back ({ m.start, m.end });
+                keepTo = trimHostFadeOut (*pass, *job->base, passAt - baseAt, baseMaterial);
+            }
             auto merged = std::make_shared<AudioData>();
             merged->sampleRate = sr;
             merged->channels.assign (channels, std::vector<float> (std::size_t (frames), 0.0f));
@@ -583,13 +619,13 @@ void Engine::workerRun()
                 if (pass->numChannels() > 0)
                 {
                     const auto& src = pass->channels[std::min (c, pass->numChannels() - 1)];
-                    std::copy (src.begin(), src.end(), merged->channels[c].begin() + passAt);
+                    std::copy (src.begin(), src.begin() + keepTo, merged->channels[c].begin() + passAt);
                 }
             }
             job->audio = std::move (merged);
             job->newOffset = newOffset;
             job->sourceShift = double (baseAt) / sr;
-            job->replaced = { double (passAt) / sr, double (passAt + passFrames) / sr };
+            job->replaced = { double (passAt) / sr, double (passAt + keepTo) / sr };
             // Hosts go on rendering a track for a while after its last region (silence): that is no material.
             job->replacedAudible.clear();
             for (const auto& r : audibleRanges (*job->audio, job->replaced.start, job->replaced.end))
@@ -772,6 +808,7 @@ void Engine::finishTransfer (const std::shared_ptr<Job>& job)
         redo->algorithm = t->algorithm;
         redo->pass = j.pass;
         redo->passStart = j.passStart;
+        redo->passEndedByHostBypass = j.passEndedByHostBypass;
         redo->base = t->audio;
         redo->baseOffset = t->offset;
         if (t->audio != nullptr)
@@ -900,6 +937,7 @@ void Engine::collectRecordedPasses()
         recorder.recycle (e.chunk);
         if (e.endOfPass && assembly != nullptr)
         {
+            assembly->endedByHostBypass = e.endedByHostBypass;
             submitPass (*assembly);
             assembly.reset();
         }
@@ -942,6 +980,7 @@ void Engine::submitPass (PassAssembly& pass)
     job->algorithm = t->algorithm;
     job->pass = std::move (audio);
     job->passStart = double (pass.start) / pass.sampleRate;
+    job->passEndedByHostBypass = pass.endedByHostBypass;
     job->base = t->audio;
     job->baseOffset = t->offset;
     if (t->audio != nullptr)
@@ -1240,15 +1279,20 @@ void Engine::setHostMatchCheck (bool on)
 
 std::optional<Engine::MismatchPlace> Engine::pendingHostMismatchPlace()
 {
-    const auto m = hostMismatch();
-    if (m.serial != mismatchPolled)
+    const auto serial = mismatchSerial.load (std::memory_order_acquire);
+    if (serial != mismatchPolled)
     {
-        mismatchPolled = m.serial;
-        const auto near = [&] (double x) { return std::abs (x - m.atSeconds) < mismatchNear; };
-        if (matchCheckOn.load() && std::none_of (mismatchAcknowledged.begin(), mismatchAcknowledged.end(), near))
+        // the places reported since the last poll, oldest first (the log keeps the latest ones)
+        auto from = mismatchPolled;
+        if (serial - from > std::uint32_t (mismatchLog.size())) from = serial - std::uint32_t (mismatchLog.size());
+        mismatchPolled = serial;
+        for (auto k = from; k != serial; ++k)
         {
+            const auto& entry = mismatchLog[std::size_t (k % mismatchLog.size())];
+            const MismatchPlace place { entry.at.load (std::memory_order_relaxed), entry.heardAt.load (std::memory_order_relaxed) };
+            const auto near = [&] (double x) { return std::abs (x - place.atSeconds) < mismatchNear; };
+            if (! matchCheckOn.load() || std::any_of (mismatchAcknowledged.begin(), mismatchAcknowledged.end(), near)) continue;
             // the latest is shown (last): a place found again moves to the end, when full the oldest goes
-            MismatchPlace place { m.atSeconds, m.heardAtSeconds };
             const auto same = std::find_if (mismatchPending.begin(), mismatchPending.end(), [&] (const MismatchPlace& p) { return near (p.atSeconds); });
             // (the newer report says what is true now: a place reported as heard elsewhere and then found to differ
             // in place, e.g. moved back over its old place, is shown as that, with "Play Edits Anyway")
@@ -1261,7 +1305,13 @@ std::optional<Engine::MismatchPlace> Engine::pendingHostMismatchPlace()
     }
     if (! matchCheckOn.load()) mismatchPending.clear();
     if (mismatchPending.empty()) return std::nullopt;
-    return mismatchPending.back();
+    auto latest = mismatchPending.back();
+    latest.places = int (mismatchPending.size());
+    latest.firstAtSeconds = std::min_element (mismatchPending.begin(), mismatchPending.end(), [] (const MismatchPlace& a, const MismatchPlace& b)
+    {
+        return a.atSeconds < b.atSeconds;
+    })->atSeconds;
+    return latest;
 }
 
 std::optional<double> Engine::pendingHostMismatch()
@@ -1302,6 +1352,8 @@ void Engine::prepare (double newRate, int maxBlockSize)
     matchCellSamples = std::max<std::int64_t> (1, std::llround (matchCellSeconds * newRate));
     matchWindow = std::max (256, int (std::lround (matchWindowSeconds * newRate)));
     matchLowpass = 1.0 - std::exp (-2.0 * 3.141592653589793 * matchLowpassHz / newRate);
+    matchLag = std::clamp (int (std::lround (returnLagRange * newRate)), 2, MatchStream::maxLag);
+    matchLagTolerance = std::max (1.0, returnLagDrift * newRate);
     playPos = (std::int64_t) std::llround (position * newRate);
     wasActive = false;
     coverState = 0.0f;
@@ -1410,6 +1462,18 @@ void Engine::processBypassed() noexcept
 {
     playing.store (false); // the own transport cannot play while the host bypasses the plugin
     dropPlaybackState();
+    // A take goes on after the bypass (the next pass starts where the host is then), but this pass ends here: its
+    // last samples may be the host's fade-out into the bypass (R3-03).
+    int expectedOwner = 0;
+    if (recorderOwner.compare_exchange_strong (expectedOwner, 1, std::memory_order_acquire))
+    {
+        if (recorder.isRecording())
+        {
+            recorder.endPass (true);
+            recordingNow.store (false, std::memory_order_relaxed);
+        }
+        recorderOwner.store (0, std::memory_order_release);
+    }
     const AudioEpoch::ScopedAudioBlock audioBlock (epoch);
     if (const Audition* a = audition.load (std::memory_order_seq_cst))
     {
@@ -1463,6 +1527,10 @@ Engine::MatchState& Engine::matchStateFor (std::int64_t cell, std::uint64_t seri
 
 void Engine::reportMismatch (double atSeconds, double heardAtSeconds) noexcept
 {
+    // every place, also when several are found between two polls (an offline bounce runs fast)
+    const auto slot = std::size_t (mismatchSerial.load (std::memory_order_relaxed) % mismatchLog.size());
+    mismatchLog[slot].at.store (atSeconds, std::memory_order_relaxed);
+    mismatchLog[slot].heardAt.store (heardAtSeconds, std::memory_order_relaxed);
     mismatchAt.store (atSeconds, std::memory_order_relaxed);
     mismatchHeardAt.store (heardAtSeconds, std::memory_order_relaxed);
     mismatchSerial.fetch_add (1, std::memory_order_release);
@@ -1485,11 +1553,13 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
     const double sr = audioRate.load (std::memory_order_relaxed);
     const int window = matchWindow;
     const double c = matchLowpass;
+    const int lag = matchLag, lags = 2 * matchLag + 1;
     for (int i = 0; i < n;)
     {
         const int count = std::min (n - i, window - s.count);
         double sxx = 0.0, syy = 0.0, sxy = 0.0, recorded = 0.0;
         double x1 = s.x1, x2 = s.x2, y1 = s.y1, y2 = s.y2;
+        int at = s.recentAt;
         for (int k = i; k < i + count; ++k)
         {
             recorded += known[k];
@@ -1501,7 +1571,15 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             sxx += x2 * x2;
             syy += y2 * y2;
             sxy += x2 * y2;
+            // the input lag samples ago against the reference lag - j samples later than it (j = 0..2 lag)
+            at = at == 0 ? lags - 1 : at - 1;
+            s.yRecent[std::size_t (at)] = s.yRecent[std::size_t (at + lags)] = y2;
+            s.xRecent[std::size_t (at)] = x2;
+            const double late = s.xRecent[std::size_t ((at + lag) % lags)];
+            const double* y = s.yRecent.data() + at; // y[j]: the reference j samples ago
+            for (int j = 0; j < lags; ++j) s.sxyLag[std::size_t (j)] += late * y[j];
         }
+        s.recentAt = at;
         s.x1 = x1, s.x2 = x2, s.y1 = y1, s.y2 = y2;
         s.sxx += sxx;
         s.syy += syy;
@@ -1515,6 +1593,8 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
         const double ex = s.sxx / s.count, ey = s.syy / s.count;
         int evidence = 0; // 1 same audio, -1 different, 0 too quiet to tell
         bool decisive = false;
+        double peakLag = 0.0; // where evidence is 1: the input's lag (samples) at the peak of the cross-correlation ...
+        bool peakInside = false; // ... if that lies inside -matchLag..matchLag
         if (std::max (ex, ey) > matchLoud)
         {
             if (ex < matchSilent)
@@ -1530,9 +1610,26 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
                 // call stretches of a moved region the same audio. A polarity flip therefore counts as other audio.
                 const double rho = s.sxy / std::sqrt (s.sxx * s.syy);
                 evidence = rho > matchRho ? 1 : (rho < mismatchRho ? -1 : 0);
+                if (evidence > 0)
+                {
+                    const auto& v = s.sxyLag;
+                    int j = 0;
+                    for (int q = 1; q < lags; ++q)
+                        if (v[std::size_t (q)] > v[std::size_t (j)]) j = q;
+                    if (j > 0 && j < lags - 1)
+                    {
+                        // (parabolic interpolation between the lags)
+                        const double a = v[std::size_t (j - 1)], b = v[std::size_t (j)], d = v[std::size_t (j + 1)];
+                        const double curve = a - 2.0 * b + d;
+                        peakLag = double (j - lag) + (curve < 0.0 ? std::clamp (0.5 * (a - d) / curve, -0.5, 0.5) : 0.0);
+                        peakInside = true;
+                    }
+                }
             }
             else if (ex < ey * mutedRatio)
                 evidence = -1; // loud transferred audio, next to nothing in the host (moved away, noise before the plugin)
+            else if (ex > loudInput && ey < ex * loudOverQuiet && s.recorded >= 0.5 * s.count)
+                evidence = -1; // clear sound in the host where the transfer recorded only room tone (R3-06)
         }
         if (decisive && nonRealtime && (s.cut || (s.sameSeen && s.differentSinceSame <= 1)))
         {
@@ -1541,11 +1638,11 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             // and the low-pass's decay after it, may say "different" once.) The input passes through for the rest
             // of this render, but that is not news (nothing moved), and no verdict is kept for the place.
             s.cut = renderCut = true;
-            s.matchRun = s.mismatchRun = 0;
+            s.mismatchRun = s.lagRun = 0;
         }
         else if (evidence < 0)
         {
-            s.matchRun = 0;
+            s.lagRun = 0;
             ++s.differentSinceSame;
             if (++s.mismatchRun >= (decisive ? 1 : mismatchWindows) && ! m.mismatch)
             {
@@ -1559,8 +1656,28 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             s.sameSeen = true;
             s.differentSinceSame = 0;
             s.cut = renderCut = false;
-            if (++s.matchRun >= matchWindows) m.mismatch = false;
+            if (m.mismatch)
+            {
+                // where the input passes through: back to the edits once the peak lag has stayed put (see returnWindows)
+                if (! peakInside)
+                    s.lagRun = 0;
+                else if (s.lagRun == 0 || std::max (s.runLagHigh, peakLag) - std::min (s.runLagLow, peakLag) > matchLagTolerance)
+                {
+                    s.lagRun = 1;
+                    s.runLagLow = s.runLagHigh = peakLag;
+                }
+                else
+                {
+                    ++s.lagRun;
+                    s.runLagLow = std::min (s.runLagLow, peakLag);
+                    s.runLagHigh = std::max (s.runLagHigh, peakLag);
+                }
+                if (s.lagRun >= returnWindows) m.mismatch = false;
+            }
+            else
+                s.lagRun = 0;
         }
+        s.sxyLag.fill (0.0);
         s.sxx = s.syy = s.sxy = s.recorded = 0.0;
         s.count = 0;
         // decayed low-pass states are flushed to zero (no denormals where the caller does not flush them)
@@ -1749,6 +1866,7 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     const std::int64_t playedTo = playPos; // where the last block played up to (the stop fade continues there)
     // plugin: the edited audio and the input are crossfaded linearly over 5 ms wherever one replaces the other
     const float coverStep = float (1.0 / (0.005 * sr));
+    const auto materialInset = (std::int64_t) std::llround (0.008 * sr);
 
     // an offline render that goes on where the last block ended stays cut (see checkHostMatch)
     if (! (nonRealtime && hostPlaying && hostPos == playedTo)) renderCut = false;
@@ -1869,12 +1987,18 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
             // Cover rises over the first 5 ms of a range and falls over its last 5 ms: the crossfade between the
             // input and the edited audio lies wholly inside the range, where the edited audio exists. (At the end
             // of transferred material, e.g. a transfer stopped in the middle of a note, the edited audio stops
-            // dead; a crossfade after the end would fade the input in from silence there.)
-            const auto fillCover = [&] (std::int64_t from, std::int64_t to, const std::pair<std::int64_t, std::int64_t>& range, float level)
+            // dead; a crossfade after the end would fade the input in from silence there.) At an edge of the
+            // material it lies another 8 ms further inside: there the renderer fades a note in (out) from silence
+            // over 8 ms, and the host may have faded its audio in when it started the take (R3-05); the input plays
+            // there instead.
+            const auto fillCover = [&] (std::int64_t from, std::int64_t to, std::size_t range, float level)
             {
+                const auto& r = snap->coverage[range];
+                const auto edges = snap->coverageMaterialEdges[range];
+                const auto first = r.first + ((edges & 1) != 0 ? materialInset : 0), last = r.second - ((edges & 2) != 0 ? materialInset : 0);
                 float* c = cover + done + (from - playPos);
                 for (auto q = from; q < to; ++q)
-                    *c++ = level * std::min ({ 1.0f, float (q - range.first + 1) * coverStep, float (range.second - q) * coverStep });
+                    *c++ = level * std::clamp (std::min (float (q - first + 1) * coverStep, float (last - q) * coverStep), 0.0f, 1.0f);
             };
             auto it = std::partition_point (snap->coverage.begin(), snap->coverage.end(),
                                             [this] (const std::pair<std::int64_t, std::int64_t>& r) { return r.second <= playPos; });
@@ -1894,12 +2018,12 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
                         const int at = int (q - playPos);
                         const bool passThrough = checkHostMatch (m, out0 + done + at, out1 != nullptr ? out1 + done + at : nullptr,
                                                                  reference + at, known + at, int (e - q), q, nonRealtime);
-                        fillCover (q, e, *it, passThrough ? 0.0f : 1.0f);
+                        fillCover (q, e, std::size_t (it - snap->coverage.begin()), passThrough ? 0.0f : 1.0f);
                         q = e;
                     }
                 }
                 else
-                    fillCover (a, b, *it, 1.0f);
+                    fillCover (a, b, std::size_t (it - snap->coverage.begin()), 1.0f);
                 p = b;
             }
             if (comparing)

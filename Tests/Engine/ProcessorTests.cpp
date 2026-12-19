@@ -408,7 +408,7 @@ VM_TEST ("transfer records host playback into the active track, pass by pass")
     engine.setTransferArmed (false);
     engine.setHostMatchCheck (false);
     const std::int64_t covered[2][2] = { { start3, start1 + passLength }, { start2, start2 + passLength } };
-    const std::int64_t margin = 441; // around the borders the two are crossfaded
+    const std::int64_t margin = 662; // around the borders the two are crossfaded (8 ms inside the material, over 5 ms)
     double worstInside = 0.0, worstOutside = 0.0;
     int inside = 0, outside = 0;
     const std::int64_t from = 4410;

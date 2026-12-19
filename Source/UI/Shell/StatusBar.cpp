@@ -178,8 +178,14 @@ void HostMismatchNotice::timerCallback()
     };
     // A region heard somewhere else: its edits stay where it was transferred, and playing them anyway changes
     // nothing where it is heard now.
-    const bool heardElsewhere = pending->heardAtSeconds >= 0.0;
-    const auto newText = heardElsewhere
+    // Several places (e.g. the host stretches the track's audio, R3-06): a summary from the earliest.
+    const bool several = pending->places > 1;
+    const bool heardElsewhere = ! several && pending->heardAtSeconds >= 0.0;
+    const auto newText = several
+                             ? "The host plays other audio than was transferred at " + juce::String (pending->places)
+                                   + " places, the first at " + time (pending->firstAtSeconds)
+                                   + " (moved regions, or audio stretched in the host?). They play unedited."
+                         : heardElsewhere
                              ? "The host plays the audio transferred at " + time (pending->atSeconds) + " at "
                                    + time (pending->heardAtSeconds) + " (moved or copied region?). It plays unedited there."
                              : "The host plays other audio at " + time (pending->atSeconds)
@@ -284,8 +290,9 @@ int EmptyState::fitTo (int availableHeight)
     readMonoInstance();
     const bool transfer = ! ctx.standalone && ctx.engine.jobs().empty(); // the steps of a transfer
     const int full = ctx.standalone ? 228 : 296;
-    const bool note = transfer && monoInstance && full + monoNoteHeight <= availableHeight;
-    const bool shortCard = transfer && ! note && full > availableHeight;
+    // The mono note matters more than the card's last paragraph (R3-04): in a short editor that goes first.
+    const bool note = transfer && monoInstance && full - compactSaving + monoNoteHeight <= availableHeight;
+    const bool shortCard = transfer && full + (note ? monoNoteHeight : 0) > availableHeight;
     if (note != noteShown || shortCard != compact)
     {
         noteShown = note;

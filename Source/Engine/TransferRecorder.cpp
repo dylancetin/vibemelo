@@ -31,7 +31,7 @@ bool TransferRecorder::push (const Event& e) noexcept
     return true;
 }
 
-void TransferRecorder::flush (bool endOfPass) noexcept
+void TransferRecorder::flush (bool endOfPass, bool byHostBypass) noexcept
 {
     Event e;
     e.chunk = current;
@@ -40,6 +40,7 @@ void TransferRecorder::flush (bool endOfPass) noexcept
     e.numChannels = passChannels;
     e.sampleRate = passRate;
     e.endOfPass = endOfPass;
+    e.endedByHostBypass = endOfPass && byHostBypass;
     e.passId = passCounter.load (std::memory_order_relaxed);
     if (push (e))
         current = nullptr;
@@ -96,10 +97,10 @@ void TransferRecorder::record (const float* const* input, int numChannels, int n
     expected = timelineSample;
 }
 
-void TransferRecorder::endPass() noexcept
+void TransferRecorder::endPass (bool byHostBypass) noexcept
 {
     if (! active.load (std::memory_order_relaxed)) return;
-    flush (true);
+    flush (true, byHostBypass);
     active.store (false, std::memory_order_relaxed);
 }
 

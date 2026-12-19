@@ -51,3 +51,82 @@ std::vector<SourceRange> audibleRanges (const AudioData& audio, double from, dou
     return merged;
 }
 } // namespace vm
+
+namespace vm
+{
+namespace
+{
+/** How a window of the pass compares with the earlier audio under it. */
+enum class Window
+{
+    Same,      // the same samples (within rounding)
+    FadedCopy, // a gain (0..1) times the earlier audio, or silence where the earlier audio has sound
+    Other      // other audio, or no earlier material there
+};
+} // namespace
+
+std::int64_t trimHostFadeOut (const AudioData& pass, const AudioData& earlier, std::int64_t offset, const std::vector<SourceRange>& material,
+                              double maxSeconds)
+{
+    const auto frames = (std::int64_t) pass.numFrames();
+    const double sr = pass.sampleRate;
+    if (frames == 0 || pass.numChannels() == 0 || earlier.numChannels() == 0 || ! (sr > 0.0) || earlier.sampleRate != sr) return frames;
+    const auto earlierFrames = (std::int64_t) earlier.numFrames();
+    const int window = std::max (8, (int) std::lround (0.001 * sr));
+    const auto limit = std::min (frames / 2, (std::int64_t) std::llround (maxSeconds * sr));
+
+    const auto hasMaterial = [&] (std::int64_t a, std::int64_t b) // earlier frames [a, b)
+    {
+        if (a < 0 || b > earlierFrames) return false;
+        if (material.empty()) return true;
+        for (const auto& m : material)
+            if (m.start * sr <= double (a) + 0.5 && double (b) - 0.5 <= m.end * sr) return true;
+        return false;
+    };
+    const auto classify = [&] (std::int64_t a) // pass frames [a, a + window)
+    {
+        if (! hasMaterial (a + offset, a + window + offset)) return Window::Other;
+        double pp = 0.0, ee = 0.0, pe = 0.0, diff = 0.0;
+        for (std::size_t c = 0; c < pass.numChannels(); ++c)
+        {
+            const auto& p = pass.channels[c];
+            const auto& e = earlier.channels[std::min (c, earlier.numChannels() - 1)];
+            for (std::int64_t i = a; i < a + window; ++i)
+            {
+                const double x = p[std::size_t (i)], y = e[std::size_t (i + offset)];
+                pp += x * x;
+                ee += y * y;
+                pe += x * y;
+                diff += (x - y) * (x - y);
+            }
+        }
+        if (diff <= 1.0e-8 * ee || (ee == 0.0 && pp == 0.0)) return Window::Same;
+        if (ee < 1.0e-12) return Window::Other; // sound recorded over silence
+        const double g = pe / ee;
+        const double residual = pp - 2.0 * g * pe + g * g * ee; // of the pass after taking g times the earlier audio away
+        if (g > -0.01 && g < 1.01 && residual <= 0.02 * ee) return Window::FadedCopy; // (a short fade changes a lot in 1 ms)
+        return Window::Other;
+    };
+    const auto silentFrame = [&] (std::int64_t i)
+    {
+        return std::all_of (pass.channels.begin(), pass.channels.end(), [i] (const std::vector<float>& c) { return c[std::size_t (i)] == 0.0f; });
+    };
+    // From the end inwards: a short digital silence, faded copies, then the same audio. (A long silence is the
+    // host playing silence there, e.g. a region that ended before the bypass: that stays.)
+    const auto maxSilence = (std::int64_t) std::llround (0.1 * sr);
+    std::int64_t zeros = 0;
+    while (zeros <= maxSilence && zeros < limit && silentFrame (frames - 1 - zeros)) ++zeros;
+    if (zeros > maxSilence) return frames;
+    if (zeros > 0 && ! hasMaterial (frames - zeros + offset, frames + offset)) return frames;
+    bool faded = zeros > 0;
+    for (std::int64_t k = zeros; k + window <= limit; k += window)
+    {
+        const auto a = frames - k - window;
+        const auto w = classify (a);
+        if (w == Window::Same) return faded ? a + window : frames;
+        if (w == Window::Other) break;
+        faded = true;
+    }
+    return frames;
+}
+} // namespace vm
