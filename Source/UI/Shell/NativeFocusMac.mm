@@ -172,11 +172,28 @@ bool activateApplication (NSRunningApplication* app)
     return [app activateWithOptions: NSApplicationActivateIgnoringOtherApps];
    #pragma clang diagnostic pop
 }
+
+bool isRescueHostApp (NSRunningApplication* app, const juce::String& hostId)
+{
+    if (app == nil || isOurProcess (app)) return false;
+    NSString* bundleId = [app bundleIdentifier];
+    if (bundleId == nil) return false;
+    return isRescueHost (text (bundleId).toStdString(), hostId.toStdString());
+}
+
+/** True if a window of ours that must keep the focus is open: a modal window or sheet, or a JUCE modal component
+    (file chooser, popup menu, call-out, alert). */
+bool dialogOpen()
+{
+    if ([NSApp modalWindow] != nil) return true;
+    auto* modal = juce::ModalComponentManager::getInstanceWithoutCreating();
+    return modal != nullptr && modal->getNumModalComponents() > 0;
+}
 } // namespace
 
 struct FocusRescue::Impl final : private juce::Timer
 {
-    explicit Impl (juce::Component& e) : editor (e)
+    Impl (juce::Component& e, const juce::String& id) : editor (e), hostId (id)
     {
         keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask: NSEventMaskKeyDown
                                                            handler: ^NSEvent* (NSEvent* event)
@@ -190,47 +207,82 @@ struct FocusRescue::Impl final : private juce::Timer
                                                                  policy.mouseReceived ([event timestamp]);
                                                                  return event;
                                                              }];
+        // queue nil: the blocks run synchronously when the notification is posted, so none can run after ~Impl
         resignObserver = [[NSNotificationCenter defaultCenter] addObserverForName: NSWindowDidResignKeyNotification
                                                                            object: nil
                                                                             queue: nil
                                                                        usingBlock: ^(NSNotification* note)
                                                                        {
-                                                                           if ([note object] != nil && [note object] == editorWindow())
-                                                                               policy.focusLeft (uptime());
+                                                                           if ([NSThread isMainThread] && [note object] != nil && [note object] == editorWindow())
+                                                                               policy.windowResigned (uptime());
                                                                        }];
-        startTimer (250);
+        // application switches are posted to the workspace's own notification centre, not the default one; should one
+        // come on another thread, it is handed to the main thread, and dropped if this object is gone by then
+        const std::shared_ptr<bool> token = alive;
+        activateObserver = [[[NSWorkspace sharedWorkspace] notificationCenter] addObserverForName: NSWorkspaceDidActivateApplicationNotification
+                                                                                           object: nil
+                                                                                            queue: nil
+                                                                                       usingBlock: ^(NSNotification* note)
+                                                                                       {
+                                                                                           NSRunningApplication* app = [[note userInfo] objectForKey: NSWorkspaceApplicationKey];
+                                                                                           const double t = uptime();
+                                                                                           if ([NSThread isMainThread])
+                                                                                           {
+                                                                                               appActivated (app, t);
+                                                                                               return;
+                                                                                           }
+                                                                                           dispatch_async (dispatch_get_main_queue(), ^{
+                                                                                               if (*token) appActivated (app, t);
+                                                                                           });
+                                                                                       }];
+        startTimer ((int) (KeyFocusRescue::pollInterval * 1000.0));
     }
 
     ~Impl() override
     {
+        *alive = false;
         stopTimer();
         if (keyMonitor != nil) [NSEvent removeMonitor: keyMonitor];
         if (mouseMonitor != nil) [NSEvent removeMonitor: mouseMonitor];
         if (resignObserver != nil) [[NSNotificationCenter defaultCenter] removeObserver: resignObserver];
+        if (activateObserver != nil) [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver: activateObserver];
     }
 
-    KeyFocusRescue::Step afterClick()
+    KeyFocusRescue::Step afterClick (bool onControl)
     {
         if (policy.confirmed()) return KeyFocusRescue::Step::none;
         const double now = uptime();
-        const double systemKey = lastSystemEvent (kCGEventKeyDown);
-        const auto step = policy.click (now, systemKey);
+        NSWindow* window = editorWindow();
+        NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        KeyFocusRescue::Click c;
+        c.editorWindowIsKey = window != nil && [NSApp keyWindow] == window;
+        c.dialogOpen = dialogOpen() || (window != nil && [window attachedSheet] != nil);
+        c.onControl = onControl;
+        c.hostFrontmost = isRescueHostApp (front, hostId);
+        const bool hadMiss = policy.hasMissedKey();
+        const auto step = policy.click (now, c);
         if (step != KeyFocusRescue::Step::none) lastStep = step;
         if (keylog::enabled())
         {
             juce::String line ("click; last key anywhere ");
-            line << ago (systemKey, now) << ", last key here " << ago (lastOwnKey, now);
-            if (step == KeyFocusRescue::Step::none) line << "; no key went elsewhere since the last click, nothing to do";
-            else line << "; a key went elsewhere " << ago (policy.missedKeyTime(), now) << " -> " << stepName (step);
-            line << "; frontmost " << frontmost();
+            line << ago (lastSystemEvent (kCGEventKeyDown), now) << ", last key here " << ago (lastOwnKey, now);
+            if (step != KeyFocusRescue::Step::none) line << "; a key went to the host " << ago (policy.missedKeyTime(), now) << " -> " << stepName (step);
+            else if (! hadMiss) line << "; no key went to the host since the last click, nothing to do";
+            else if (! c.editorWindowIsKey || c.dialogOpen)
+                line << "; a key went to the host, but the editor's window is not key (" << yesNo (c.editorWindowIsKey) << ") or a dialog is open ("
+                     << yesNo (c.dialogOpen) << "): waiting for a later click";
+            else if (c.onControl) line << "; a key went to the host, but this click was on a control: waiting for a click elsewhere";
+            else if (! c.hostFrontmost) line << "; a key went to the host, but the host is not frontmost: nothing to do";
+            else line << "; a key went to the host, every step is used up";
+            line << "; frontmost " << appName (front);
             rescueLog (line);
         }
 
         switch (step)
         {
             case KeyFocusRescue::Step::refreshResponder: refreshResponder(); break;
-            case KeyFocusRescue::Step::resignAndMakeKey: resignAndMakeKey(); break;
-            case KeyFocusRescue::Step::activationCycle: activationCycle(); break;
+            case KeyFocusRescue::Step::orderFrontAndMakeKey: orderFrontAndMakeKey(); break;
+            case KeyFocusRescue::Step::activationCycle: activationCycle (front); break;
             case KeyFocusRescue::Step::showHint:
             case KeyFocusRescue::Step::none: break;
         }
@@ -239,11 +291,13 @@ struct FocusRescue::Impl final : private juce::Timer
 
 private:
     juce::Component& editor;
+    const juce::String hostId;
     KeyFocusRescue policy;
     KeyFocusRescue::Step lastStep = KeyFocusRescue::Step::none;
     double lastOwnKey = -1.0;
     bool reportedMiss = false;
-    id keyMonitor = nil, mouseMonitor = nil, resignObserver = nil; // held by AppKit until removed
+    std::shared_ptr<bool> alive = std::make_shared<bool> (true); // main thread only
+    id keyMonitor = nil, mouseMonitor = nil, resignObserver = nil, activateObserver = nil; // held by AppKit until removed
 
     NSWindow* editorWindow()
     {
@@ -266,53 +320,63 @@ private:
         }
     }
 
-    // ---- Timer: a key that went elsewhere, a click outside our process
+    void appActivated (NSRunningApplication* app, double t)
+    {
+        if (app == nil || isOurProcess (app) || policy.confirmed()) return;
+        const bool hadMiss = policy.hasMissedKey();
+        policy.otherAppActivated (t);
+        if (hadMiss) rescueLog (appName (app) + " became active: the key that went elsewhere no longer counts");
+    }
+
+    // ---- Timer: a key that went to the host, a click outside our process
     void timerCallback() override
     {
         if (policy.confirmed()) return stopTimer();
         const double now = uptime();
+        NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
         policy.systemMouseDown (lastSystemMouseDown(), now);
-        policy.systemKeyDown (lastSystemEvent (kCGEventKeyDown), now);
+        policy.systemKeyDown (lastSystemEvent (kCGEventKeyDown), now, isRescueHostApp (front, hostId));
         const bool missed = policy.hasMissedKey();
         if (missed && ! reportedMiss)
-            rescueLog ("a key went to another application " + ago (policy.missedKeyTime(), now) + " (frontmost " + frontmost()
+            rescueLog ("a key went to the host " + ago (policy.missedKeyTime(), now) + " (frontmost " + appName (front)
                        + "); the next click into the editor takes the next step");
         reportedMiss = missed;
     }
 
-    // ---- the steps
+    // ---- the steps (only while the editor's window is key and no dialog of ours is open, see afterClick)
     void refreshResponder()
     {
         NSView* view = viewOf (editor);
         NSWindow* w = view != nil ? [view window] : nil;
         if (w == nil) return rescueLog ("step 1 skipped: the editor is in no window");
-        [w makeFirstResponder: nil];
+        // the nil round trip makes JUCE's focused component lose and regain focus: not while text is being edited
+        if (dynamic_cast<juce::TextEditor*> (juce::Component::getCurrentlyFocusedComponent()) == nullptr)
+            [w makeFirstResponder: nil];
         if ([w canBecomeKeyWindow]) [w makeKeyWindow];
         [w makeFirstResponder: view];
         rescueLog ("after step 1: " + describe (editor));
     }
 
-    void resignAndMakeKey()
+    void orderFrontAndMakeKey()
     {
         NSView* view = viewOf (editor);
         NSWindow* w = view != nil ? [view window] : nil;
         if (w == nil) return rescueLog ("step 2 skipped: the editor is in no window");
-        // AppKit may skip makeKeyWindow for a window that already thinks it is key; clear that first
-        [w resignKeyWindow];
-        if ([w canBecomeKeyWindow]) [w makeKeyWindow];
+        if ([w canBecomeKeyWindow]) [w makeKeyAndOrderFront: nil];
         [w makeFirstResponder: view];
         rescueLog ("after step 2: " + describe (editor));
     }
 
     // Does what the user does by hand (switch to another application and back): this process becomes the active
     // application, so the host resigns active; shortly after, the host gets the activation back and, with our view
-    // existing, can hand the keyboard focus to it. The host must not stay inactive: the hand-back is asked again
-    // once if this process is still in front.
-    void activationCycle()
+    // existing, can hand the keyboard focus to it. Only while the host is frontmost (afterClick checked that), and the
+    // activation is handed back only while this process is still frontmost: if the user went to another application
+    // in between, or our activation was refused, nothing is pulled to the front. The hand-back is asked once more if
+    // this process is still frontmost after it.
+    void activationCycle (NSRunningApplication* host)
     {
-        NSRunningApplication* host = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        if (host == nil || isOurProcess (host))
-            return rescueLog ("step 3 skipped: frontmost is " + appName (host) + ", there is no other application to cycle");
+        if (! isRescueHostApp (host, hostId))
+            return rescueLog ("step 3 skipped: frontmost is " + appName (host) + ", not the host");
 
         const bool asked = activateOurProcess();
         rescueLog ("step 3: asked to activate this process (" + juce::String (asked ? "accepted" : "refused") + "), host " + appName (host)
@@ -321,15 +385,18 @@ private:
         const juce::Component::SafePointer<juce::Component> safe (&editor);
         dispatch_after (dispatch_time (DISPATCH_TIME_NOW, (int64_t) (0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if ([host isTerminated]) return;
-            const juce::String before = frontmost();
+            NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+            if (! isOurProcess (front))
+            {
+                rescueLog ("step 3: frontmost is " + appName (front) + ", not this process; no hand-back needed");
+                return;
+            }
             const bool back = activateApplication (host);
-            rescueLog ("step 3: frontmost was " + before + "; handed the activation back to " + appName (host) + " ("
-                       + (back ? "accepted" : "refused") + ")");
+            rescueLog ("step 3: handed the activation back to " + appName (host) + " (" + (back ? "accepted" : "refused") + ")");
 
             dispatch_after (dispatch_time (DISPATCH_TIME_NOW, (int64_t) (0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if ([host isTerminated]) return;
-                NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
-                if (isOurProcess (front))
+                if (isOurProcess ([[NSWorkspace sharedWorkspace] frontmostApplication]))
                 {
                     const bool again = activateApplication (host);
                     rescueLog ("step 3: this process is still frontmost; asked " + appName (host) + " again ("
@@ -342,7 +409,7 @@ private:
     }
 };
 
-FocusRescue::FocusRescue (juce::Component& editor) : impl (std::make_unique<Impl> (editor)) {}
+FocusRescue::FocusRescue (juce::Component& editor, const juce::String& hostId) : impl (std::make_unique<Impl> (editor, hostId)) {}
 FocusRescue::~FocusRescue() = default;
-KeyFocusRescue::Step FocusRescue::afterClick() { return impl->afterClick(); }
+KeyFocusRescue::Step FocusRescue::afterClick (bool onControl) { return impl->afterClick (onControl); }
 } // namespace vm::ui::nativefocus

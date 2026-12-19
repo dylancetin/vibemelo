@@ -28,21 +28,35 @@ juce::String describe (juce::Component&);
     target (__MAC_OS_X_VERSION_MIN_REQUIRED) and the compiler; elsewhere the compiler. */
 juce::String buildInfo();
 
+/** R4-KEYS: true if `clicked` (or a parent of it inside `editor`) is a control whose click may open a window or
+    edit text: a button, a combo box, a label or a text editor. The focus rescue leaves such clicks alone. */
+inline bool isControlClick (const juce::Component* clicked, const juce::Component& editor)
+{
+    for (auto* c = clicked; c != nullptr && c != &editor; c = c->getParentComponent())
+        if (dynamic_cast<const juce::Button*> (c) != nullptr || dynamic_cast<const juce::ComboBox*> (c) != nullptr
+            || dynamic_cast<const juce::Label*> (c) != nullptr || dynamic_cast<const juce::TextEditor*> (c) != nullptr)
+            return true;
+    return false;
+}
+
 /**
     R4-KEYS: wins the host's keyboard focus back for an editor whose keys go to another application (Logic with an
-    out-of-process AU, see KeyFocusRescue.h). macOS watches the keys its process receives and the system's last key
-    and mouse times; after a click into the editor that followed a key that went elsewhere it takes the next step of
-    KeyFocusRescue and logs it to the key log. A no-op while keys reach the editor, and on Windows and Linux.
+    out-of-process AU, see KeyFocusRescue.h). Create it only where rescueApplies() says so. macOS watches the keys
+    its process receives, the system's last key and mouse times and application switches; after a click into the
+    editor that followed a key that went to Logic it takes the next step of KeyFocusRescue and logs it to the key
+    log. A no-op while keys reach the editor, and on Windows and Linux.
 */
 class FocusRescue
 {
 public:
-    explicit FocusRescue (juce::Component& editor);
+    /** `hostId`: the host's bundle identifier as the AU wrapper reported it (may be empty). */
+    FocusRescue (juce::Component& editor, const juce::String& hostId);
     ~FocusRescue();
 
-    /** After a click into the editor ended (not while a dialog is in front). Returns the step it took: showHint
-        means every step failed and the caller should tell the user (once). */
-    KeyFocusRescue::Step afterClick();
+    /** After a click into the editor ended; `onControl`: see isControlClick. Does nothing while the editor's window
+        is not the key window or a dialog, file chooser or menu of ours is open. Returns the step it took: showHint
+        means every step failed and the caller should tell the user (once per editor). */
+    KeyFocusRescue::Step afterClick (bool onControl);
 
 private:
     struct Impl;

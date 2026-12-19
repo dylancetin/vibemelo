@@ -39,8 +39,8 @@ juce::String buildInfo()
 struct FocusRescue::Impl
 {
 };
-FocusRescue::FocusRescue (juce::Component&) {}
+FocusRescue::FocusRescue (juce::Component&, const juce::String&) {}
 FocusRescue::~FocusRescue() = default;
-KeyFocusRescue::Step FocusRescue::afterClick() { return KeyFocusRescue::Step::none; }
+KeyFocusRescue::Step FocusRescue::afterClick (bool) { return KeyFocusRescue::Step::none; }
 } // namespace vm::ui::nativefocus
 #endif

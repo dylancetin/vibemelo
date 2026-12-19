@@ -320,7 +320,8 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
     The editor then keeps its keys (editorOwnsKey, R1-13) and leaves the rest to the host as before.
     Logic with an out-of-process AU can keep every key although all of that is in order (R4-KEYS): after a click
     that follows a key that went elsewhere, nativefocus::FocusRescue takes the next step to win the keys back, and
-    when none is left the status bar tells the user how to do it by hand (in Logic, once per editor).
+    when none is left the status bar tells the user how to do it by hand (once per editor). Only for an AU editor in
+    Logic's out-of-process service: everywhere else the rescue does not exist.
 */
 struct VibeMeloEditor::KeyFocusGuard final : private juce::MouseListener,
                                              private juce::FocusChangeListener,
@@ -330,11 +331,11 @@ struct VibeMeloEditor::KeyFocusGuard final : private juce::MouseListener,
     KeyFocusGuard (VibeMeloEditor& e, bool inHost)
         : editor (e), hosted (inHost), bridge (e, [this] (const juce::KeyPress& k) { return routeStrayKey (k); })
     {
-        if (hosted)
-        {
-            rescue = std::make_unique<nativefocus::FocusRescue> (editor);
-            hostIsLogic = juce::PluginHostType().isLogic() || juce::PluginHostType::hostIdReportedByWrapper.containsIgnoreCase ("logic");
-        }
+        // R4-KEYS: only an AU editor in Logic's out-of-process service; everywhere else this stays null (a no-op)
+        const bool hostIsLogic = juce::PluginHostType().isLogic() || juce::PluginHostType::hostIdReportedByWrapper.containsIgnoreCase ("logic");
+        const auto process = juce::File::getSpecialLocation (juce::File::hostApplicationPath).getFileName();
+        if (hosted && rescueApplies (editor.processor.wrapperType == juce::AudioProcessor::wrapperType_AudioUnit, hostIsLogic, process.toStdString()))
+            rescue = std::make_unique<nativefocus::FocusRescue> (editor, juce::PluginHostType::hostIdReportedByWrapper);
         bridge.viewIsFirstResponder = [this]
         {
             const bool ours = nativefocus::viewIsFirstResponder (editor);
@@ -399,8 +400,7 @@ private:
     VibeMeloEditor& editor;
     const bool hosted;
     WrapperKeyBridge bridge;
-    std::unique_ptr<nativefocus::FocusRescue> rescue; // in a host only
-    bool hostIsLogic = false;
+    std::unique_ptr<nativefocus::FocusRescue> rescue; // an AU in Logic's out-of-process service only
     juce::Component::SafePointer<juce::Component> tapped; // the focused component, while logging
     juce::String lastState;
 
@@ -465,22 +465,23 @@ private:
     void mouseUp (const juce::MouseEvent& e) override
     {
         if (e.eventComponent != nullptr && e.eventComponent == editor.grip.get()) claimFocus ("resize grip released");
-        rescueKeys();
+        rescueKeys (e.eventComponent);
     }
 
-    /** After a click: if a key went to another application since the last click, try the next way to get the keys
-        (R4-KEYS). Not behind a dialog: the click may just have opened it, and it must keep the focus. */
-    void rescueKeys()
+    /** After a click: if a key went to Logic since the last click, try the next way to get the keys (R4-KEYS). Not
+        behind a dialog or after a click on a control: the click may just have opened a window that must keep the
+        focus (FocusRescue checks the native state too). */
+    void rescueKeys (juce::Component* clicked)
     {
         if (rescue == nullptr || editor.isCurrentlyBlockedByAnotherModalComponent()) return;
-        switch (rescue->afterClick())
+        switch (rescue->afterClick (nativefocus::isControlClick (clicked, editor)))
         {
             case KeyFocusRescue::Step::none:
             case KeyFocusRescue::Step::activationCycle: break; // the window gets its key status back later, by itself
             case KeyFocusRescue::Step::refreshResponder:
-            case KeyFocusRescue::Step::resignAndMakeKey: claimFocus ("focus rescue"); break;
-            case KeyFocusRescue::Step::showHint:
-                if (hostIsLogic) editor.shell->statusBar.showMessage ("Keys not reaching VibeMelo? Click another app and back to Logic.", 60);
+            case KeyFocusRescue::Step::orderFrontAndMakeKey: claimFocus ("focus rescue"); break;
+            case KeyFocusRescue::Step::showHint: // once per editor, i.e. each time the plugin window is opened
+                editor.shell->statusBar.showMessage ("Keys going to Logic instead of VibeMelo? Click another app, then click back into Logic.", 60);
                 break;
         }
     }
