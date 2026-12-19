@@ -759,3 +759,28 @@ VM_TEST ("the host's tempo is followed while the host is stopped")
     CHECK (engine.document().tempo.signatures.front().numerator == 6 && engine.document().tempo.signatures.front().denominator == 8);
     CHECK (! engine.session().canUndo() && ! engine.isDirty());
 }
+
+VM_TEST ("the processor knows when the host gives it a mono layout, also when the host changes it later (R1b-07)")
+{
+    VibeMeloProcessor p;
+    CHECK (! p.hasMonoOutput()); // stereo by default
+    const auto layout = [] (const juce::AudioChannelSet& set)
+    {
+        juce::AudioProcessor::BusesLayout l;
+        l.inputBuses.add (set);
+        l.outputBuses.add (set);
+        return l;
+    };
+    // what an AU host does in Initialize: a mono insert (or one instance of a dual-mono insert) ...
+    CHECK (p.setBusesLayout (layout (juce::AudioChannelSet::mono())));
+    CHECK (p.hasMonoOutput());
+    // ... and the track turned stereo while the instance (and its editor) stays
+    CHECK (p.setBusesLayout (layout (juce::AudioChannelSet::stereo())));
+    CHECK (! p.hasMonoOutput());
+    // a layout the processor refuses changes nothing
+    juce::AudioProcessor::BusesLayout monoToStereo;
+    monoToStereo.inputBuses.add (juce::AudioChannelSet::mono());
+    monoToStereo.outputBuses.add (juce::AudioChannelSet::stereo());
+    CHECK (! p.setBusesLayout (monoToStereo));
+    CHECK (! p.hasMonoOutput());
+}

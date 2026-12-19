@@ -245,15 +245,42 @@ EmptyState::EmptyState (AppContext& c) : ctx (c)
     addAndMakeVisible (action);
     ctx.session.addListener (this);
     changed();
+    if (! ctx.standalone) startTimerHz (4); // follows the host's channel layout (see isMonoInstance)
 }
 
 EmptyState::~EmptyState() { ctx.session.removeListener (this); }
 
 bool EmptyState::shouldShow() const { return ctx.session.document().tracks.empty(); }
 
-bool EmptyState::showsMonoNote() const { return ! ctx.standalone && ctx.engine.jobs().empty() && isMonoInstance && isMonoInstance(); }
+bool EmptyState::readMonoInstance()
+{
+    const bool mono = isMonoInstance != nullptr && isMonoInstance();
+    if (mono == monoInstance) return false;
+    monoInstance = mono;
+    return true;
+}
 
-int EmptyState::preferredHeight() const { return (ctx.standalone ? 228 : 296) + (showsMonoNote() ? monoNoteHeight : 0); }
+void EmptyState::timerCallback()
+{
+    if (readMonoInstance()) changed(); // the owner lays the card out again (onVisibilityMayHaveChanged)
+}
+
+int EmptyState::fitTo (int availableHeight)
+{
+    readMonoInstance();
+    const bool transfer = ! ctx.standalone && ctx.engine.jobs().empty(); // the steps of a transfer
+    const int full = ctx.standalone ? 228 : 296;
+    const bool note = transfer && monoInstance && full + monoNoteHeight <= availableHeight;
+    const bool shortCard = transfer && ! note && full > availableHeight;
+    if (note != noteShown || shortCard != compact)
+    {
+        noteShown = note;
+        compact = shortCard;
+        resized();
+        repaint();
+    }
+    return (compact ? full - compactSaving : full) + (noteShown ? monoNoteHeight : 0);
+}
 
 void EmptyState::setFileDragActive (bool active)
 {
@@ -279,7 +306,7 @@ void EmptyState::changed()
 void EmptyState::resized()
 {
     const int w = juce::jmin (getWidth() - 48, action.idealWidth (30) + 14);
-    const int bottom = getHeight() - (showsMonoNote() ? monoNoteHeight : 0);
+    const int bottom = getHeight() - (noteShown ? monoNoteHeight : 0);
     action.setBounds (getLocalBounds().withSizeKeepingCentre (juce::jmax (40, w), 30).withY (bottom - 30 - 26));
 }
 
@@ -293,7 +320,7 @@ void EmptyState::paint (juce::Graphics& g)
 
     auto r = getLocalBounds().reduced (28, 24);
     const auto jobs = ctx.engine.jobs();
-    if (showsMonoNote())
+    if (noteShown)
     {
         // below the steps and the button: a separator line and the note
         auto note = r.removeFromBottom (monoNoteHeight - 14);
@@ -329,7 +356,8 @@ void EmptyState::paint (juce::Graphics& g)
     else
     {
         title = "Transfer audio from your host";
-        body = "1.  Arm the transfer.\n2.  Play the passage you want to edit in your host.\n3.  Stop the host: the passage appears here as notes, and the transfer disarms.\n\nFrom then on VibeMelo plays the edited audio in place of the track. You can also drop an audio file here.";
+        body = "1.  Arm the transfer.\n2.  Play the passage you want to edit in your host.\n3.  Stop the host: the passage appears here as notes, and the transfer disarms.";
+        if (! compact) body << "\n\nFrom then on VibeMelo plays the edited audio in place of the track. You can also drop an audio file here.";
     }
     g.setColour (theme::text);
     g.setFont (theme::font (16.0f, true));

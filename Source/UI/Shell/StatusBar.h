@@ -65,7 +65,7 @@ private:
 };
 
 /** Card shown over the empty note editor: how to get audio in, or the progress of the first import. */
-class EmptyState : public juce::Component, private SessionListener
+class EmptyState : public juce::Component, private SessionListener, private juce::Timer
 {
 public:
     explicit EmptyState (AppContext&);
@@ -73,12 +73,14 @@ public:
 
     /** True while there is nothing to edit (no tracks). The editor shows the card then. */
     bool shouldShow() const;
-    /** Plugin: true if this instance processes one channel. The card then explains that in a host's dual-mono
-        mode (one instance per channel of a stereo track, as Logic offers it) each channel is transferred and
-        edited on its own. Without it the card has no such note. */
+    /** Plugin: true if this instance processes one channel (a mono insert, or one of the instances of a host's
+        dual-mono insert on a stereo track). The card then has a note that this instance edits one channel. Polled
+        (the host may change the layout while the editor is open). */
     std::function<bool()> isMonoInstance;
-    /** The card's height for the current content. */
-    int preferredHeight() const;
+    /** Lays out the card's content for the height the editor has for it and returns the card's height (at most
+        availableHeight unless even the shortest card is taller). The mono note is shown only if it fits whole;
+        in a short editor the card leaves out its last paragraph. */
+    int fitTo (int availableHeight);
     std::function<void()> onVisibilityMayHaveChanged;
     void setFileDragActive (bool active);
 
@@ -89,12 +91,15 @@ private:
     void documentChanged (const DocumentChange&) override { changed(); }
     void analysisProgressChanged() override { changed(); }
     void transportChanged() override { changed(); }
+    void timerCallback() override;
     void changed();
-    bool showsMonoNote() const;
+    bool readMonoInstance(); // true if it changed
 
-    static constexpr int monoNoteHeight = 70;
+    static constexpr int monoNoteHeight = 70, compactSaving = 68;
     AppContext& ctx;
     IconButton action;
     bool dragActive = false;
+    bool monoInstance = false; // isMonoInstance(), as last read
+    bool noteShown = false, compact = false; // as fitTo() laid out the card
 };
 } // namespace vm::ui

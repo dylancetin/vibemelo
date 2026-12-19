@@ -1,6 +1,7 @@
 // The plugin / standalone audio processor: a thin adapter between JUCE's AudioProcessor and vm::Engine.
 #pragma once
 #include "Engine/Engine.h"
+#include <atomic>
 #include <juce_audio_processors_headless/juce_audio_processors_headless.h>
 
 /**
@@ -28,6 +29,9 @@ public:
     vm::Session& session() noexcept { return theEngine.session(); }
     /** True when running as the standalone app (own transport) rather than inside a host. */
     bool isStandalone() const noexcept { return wrapperType == wrapperType_Standalone; }
+    /** True while the main output has one channel: a mono insert, or one of the instances of a dual-mono insert on a
+        stereo track. Follows the host's layout changes (they may come while the editor is open). Any thread. */
+    bool hasMonoOutput() const noexcept { return monoOutput.load (std::memory_order_relaxed); }
 
     void prepareToPlay (double sampleRate, int maximumBlockSize) override;
     void releaseResources() override;
@@ -35,6 +39,7 @@ public:
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     /** The input passes through; the engine drops what was playing, so that it starts clean when processing resumes. */
     void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processorLayoutsChanged() override;
 
     juce::AudioProcessorEditor* createEditor() override; // defined in PluginEditorFactory.cpp
     bool hasEditor() const override { return true; }
@@ -52,5 +57,6 @@ public:
 
 private:
     vm::Engine theEngine;
+    std::atomic<bool> monoOutput { false }; // see hasMonoOutput
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VibeMeloProcessor)
 };

@@ -35,6 +35,7 @@ VibeMeloProcessor::VibeMeloProcessor()
     // the standalone keeps its project in files (see the class comment): there is no host to tell
     if (wrapperType != wrapperType_Standalone)
         theEngine.setHostStateChangedCallback ([this] { updateHostDisplay (stateChangedDetails (wrapperType)); });
+    processorLayoutsChanged();
 }
 
 VibeMeloProcessor::~VibeMeloProcessor() = default;
@@ -51,6 +52,10 @@ bool VibeMeloProcessor::isBusesLayoutSupported (const BusesLayout& layouts) cons
     // the standalone may run without an input device; in a host the edited audio replaces the input 1:1
     return in == out || in.isDisabled();
 }
+
+// JUCE calls this after every change of the bus layout (setBusesLayout etc.); the AU wrapper applies the host's layout
+// in Initialize, which the host may call again while the editor is open. The editor polls hasMonoOutput().
+void VibeMeloProcessor::processorLayoutsChanged() { monoOutput.store (getMainBusNumOutputChannels() == 1, std::memory_order_relaxed); }
 
 void VibeMeloProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
