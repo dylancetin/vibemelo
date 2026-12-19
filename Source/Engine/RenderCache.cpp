@@ -321,6 +321,15 @@ bool RenderManager::waitUntilIdle (int timeoutMs) const
     return true;
 }
 
+void RenderManager::setPaused (bool shouldPause)
+{
+    {
+        const std::lock_guard<std::mutex> lock (mutex);
+        paused = shouldPause;
+    }
+    wake.notify_all();
+}
+
 bool RenderManager::isRangeClean (double start, double end) const
 {
     const std::lock_guard<std::mutex> lock (mutex);
@@ -365,6 +374,11 @@ void RenderManager::run (Slot& slot)
     for (;;)
     {
         if (quit) return;
+        if (paused)
+        {
+            wake.wait (lock);
+            continue;
+        }
 
         // 1. a track whose source must be prepared
         TrackId prepId = 0;

@@ -1,6 +1,7 @@
 #include "DspTestUtil.h"
 #include "TestKit.h"
 #include <chrono>
+#include <limits>
 
 using namespace vm;
 using namespace dsptest;
@@ -921,4 +922,34 @@ VM_TEST ("two notes that both have no audio beyond their shared edge fade into e
         joined.insert (joined.end(), rest.begin(), rest.end());
         CHECK (maxDiff (joined, whole) == 0.0);
     }
+}
+
+VM_TEST ("noteRuns joins notes that overlap or touch and splits at real gaps")
+{
+    const auto same = [] (const std::vector<SourceRange>& got, const std::vector<SourceRange>& want)
+    {
+        if (got.size() != want.size()) return false;
+        for (std::size_t i = 0; i < got.size(); ++i)
+            if (got[i].start != want[i].start || got[i].end != want[i].end) return false;
+        return true;
+    };
+
+    CHECK (noteRuns ({}).empty());
+    // overlapping, touching, and a gap far below a sample: one run
+    CHECK (same (noteRuns ({ makeNote (1, 0.0, 1.0, 60), makeNote (2, 0.8, 1.5, 62) }), { { 0.0, 1.5 } }));
+    CHECK (same (noteRuns ({ makeNote (1, 0.0, 1.0, 60), makeNote (2, 1.0, 2.0, 62) }), { { 0.0, 2.0 } }));
+    CHECK (same (noteRuns ({ makeNote (1, 0.0, 1.0, 60), makeNote (2, 1.0 + 1.0e-7, 2.0, 62) }), { { 0.0, 2.0 } }));
+    // a millisecond apart: two runs
+    CHECK (same (noteRuns ({ makeNote (1, 0.0, 1.0, 60), makeNote (2, 1.001, 2.0, 62) }), { { 0.0, 1.0 }, { 1.001, 2.0 } }));
+    // a note inside another does not end the run early
+    CHECK (same (noteRuns ({ makeNote (1, 0.0, 3.0, 60), makeNote (2, 1.0, 2.0, 62), makeNote (3, 3.0, 4.0, 64) }),
+                 { { 0.0, 4.0 } }));
+    // unsorted input: sorted runs
+    CHECK (same (noteRuns ({ makeNote (3, 5.0, 6.0, 64), makeNote (1, 0.0, 1.0, 60), makeNote (2, 1.0, 2.0, 62) }),
+                 { { 0.0, 2.0 }, { 5.0, 6.0 } }));
+    // NaN and reversed notes are ignored; a zero-length note joins a run it touches or is a run of its own
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    CHECK (same (noteRuns ({ makeNote (1, nan, 1.0, 60), makeNote (2, 0.5, nan, 60), makeNote (3, 2.0, 1.0, 60),
+                             makeNote (4, 3.0, 4.0, 62), makeNote (5, 4.0, 4.0, 62), makeNote (6, 7.0, 7.0, 62) }),
+                 { { 3.0, 4.0 }, { 7.0, 7.0 } }));
 }

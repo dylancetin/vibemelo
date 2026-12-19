@@ -1155,9 +1155,10 @@ namespace
 
 std::vector<SourceRange> noteRuns (const std::vector<Note>& notes)
 {
-    // The renderer joins two notes into a chain when they meet within 0.01 samples (at most 1e-7 s at 96 kHz);
-    // a run joins them within a microsecond, so it always holds the whole chain.
-    constexpr double tolerance = 1.0e-6;
+    // The renderer joins two notes into a chain when they meet within 0.01 samples, which is 1e-7 s at 96 kHz but
+    // 1.25e-6 s at 8 kHz. A run joins notes within 0.1 ms, more than 0.01 samples at any rate above 100 Hz, so it
+    // always holds the whole chain (a larger tolerance only makes runs larger, which is safe).
+    constexpr double tolerance = 1.0e-4;
     std::vector<SourceRange> spans;
     spans.reserve (notes.size());
     for (const auto& n : notes)

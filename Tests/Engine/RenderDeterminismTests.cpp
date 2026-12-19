@@ -242,6 +242,18 @@ VM_TEST ("render: after every kind of edit, undo and redo the cache is the docum
     Engine e (manualOptions());
     const auto id = e.addTrack (legatoVoice (9.0), "vocal");
     CHECK (settle (e));
+    // processed notes that join are synthesised as one chain: every edit below lands inside a chain
+    CHECK (e.session().perform ("Correct Pitch", [&] (Document& d)
+    {
+        auto& track = *d.findTrack (id);
+        edit::NoteIds all;
+        for (const auto& n : track.notes) all.push_back (n.id);
+        edit::CorrectPitchOptions o;
+        o.centerPercent = 100.0f;
+        o.driftPercent = 49.0f;
+        edit::correctPitch (d, track, all, o);
+        return RenderRanges();
+    }));
     const auto ids = [&] { return joinedNotes (*e.document().findTrack (id)); };
     CHECK (ids().size() >= 12);
     if (ids().size() < 12) return;
@@ -303,12 +315,46 @@ VM_TEST ("render: after every kind of edit, undo and redo the cache is the docum
         for (std::size_t i = 0; i + 1 < t.notes.size(); ++i)
             if (t.notes[i].id == j[0]) { edit::mergeNotes (t, { j[0], t.notes[i + 1].id }); return; }
     });
-    for (int k = 0; k < 9; ++k)
+    // across runs: the last note of a run stretched to the start of the next one (joins the two runs), then the
+    // last note of a run moved into the middle of the next one
+    const auto lastOfRun = [] (const Track& t, const SourceRange& run) -> const Note*
+    {
+        for (const auto& n : t.notes)
+            if (std::abs (n.end - run.end) < 1.0e-9) return &n;
+        return nullptr;
+    };
+    edit ("stretch into the next run", [&] (Document&, Track& t, const std::vector<NoteId>&)
+    {
+        const auto runs = noteRuns (t.notes);
+        CHECK (runs.size() >= 3);
+        if (runs.size() < 3) return;
+        const auto* n = lastOfRun (t, runs[0]);
+        CHECK (n != nullptr);
+        if (n != nullptr) edit::moveNoteEdge (t, n->id, edit::NoteEdge::End, runs[1].start);
+    });
+    CHECK (noteRuns (e.document().findTrack (id)->notes).size() >= 2);
+    edit ("move into the next run", [&] (Document& d, Track& t, const std::vector<NoteId>&)
+    {
+        const auto runs = noteRuns (t.notes);
+        CHECK (runs.size() >= 2);
+        if (runs.size() < 2) return;
+        const auto* n = lastOfRun (t, runs[runs.size() - 2]);
+        CHECK (n != nullptr);
+        if (n != nullptr)
+        {
+            const auto& next = runs.back();
+            const double target = 0.5 * (next.start + next.end);
+            edit::moveNotes (d.tempo, t, { n->id }, target - n->start);
+        }
+    });
+
+    // undo everything, Correct Pitch too, and redo it
+    for (int k = 0; k < 12; ++k)
     {
         CHECK (e.session().undo());
         check ("undo");
     }
-    for (int k = 0; k < 9; ++k)
+    for (int k = 0; k < 12; ++k)
     {
         CHECK (e.session().redo());
         check ("redo");
@@ -426,6 +472,7 @@ VM_TEST ("render: the first offline bounce after a reopen and an edit plays no s
     CHECK (notes.size() >= 4);
     if (notes.size() < 4) return;
     const auto moved = notes[notes.size() / 2].id;
+    engine.pauseRenderingForTests (true); // the edit's re-render must still be under way when the bounce starts
     engine.auditionNote (id, moved);
     engine.session().beginGesture ("Move Notes");
     for (int s = 1; s <= 6; ++s)
@@ -439,6 +486,7 @@ VM_TEST ("render: the first offline bounce after a reopen and an edit plays no s
     host.idle (100.0);
     CHECK (engine.pendingRenderWork() > 0); // the bounce starts while rendering is under way
     const auto end = (std::int64_t) std::ceil ((engine.document().endTime() + 0.5) * rate);
+    engine.pauseRenderingForTests (false);
     const auto first = host.bounce (end);
 
     // before the region the project is silent

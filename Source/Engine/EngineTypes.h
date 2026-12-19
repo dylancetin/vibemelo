@@ -32,9 +32,10 @@ struct TrackRange
     longer valid.
 
     The session additionally compares the notes before and after the edit itself and re-renders whatever
-    differs (old and new position of each changed note plus a margin), and it re-renders a whole track when
-    its audio, analysis or offset changed. So for ordinary note edits returning `{}` is correct; report
-    ranges only for effects that the comparison cannot see, or as an explicit statement of intent.
+    differs (old and new position of each changed note plus a margin, widened to the runs of joined notes
+    they overlap, see diffForRender), and it re-renders a whole track when its audio, analysis or offset
+    changed. So for ordinary note edits returning `{}` is correct; report ranges only for effects that the
+    comparison cannot see, or as an explicit statement of intent.
 */
 struct RenderRanges
 {

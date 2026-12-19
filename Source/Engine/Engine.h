@@ -129,6 +129,8 @@ public:
 
     /** Blocks of audio (and sources) still to be rendered; 0 = playback matches the document. Any thread. */
     int pendingRenderWork() const noexcept { return renderer.pendingWork(); }
+    /** Tests only: holds the render workers (scheduled work stays pending) until called with false. */
+    void pauseRenderingForTests (bool shouldPause) { renderer.setPaused (shouldPause); }
     /** Blocks the caller until all rendering is done (or the timeout passed). Not for the audio thread;
         meant for tests and offline tools. Returns true if everything is rendered. */
     bool waitForRenders (int timeoutMs) { return renderer.waitUntilIdle (timeoutMs); }

@@ -121,6 +121,10 @@ public:
     /** True if no block touching the timeline range [start, end) is waiting to be rendered. Takes a lock. */
     bool isRangeClean (double start, double end) const;
 
+    /** Tests only: while paused, the workers start no new work (blocks being rendered finish); scheduled work
+        stays pending. Any thread but the audio thread. */
+    void setPaused (bool);
+
     /** Copies rendered audio (timeline samples at the cache rate) of a track; out gets the cache's channels.
         For tests and displays. Returns false if the track is unknown. */
     bool read (TrackId, std::int64_t startSample, int numSamples, std::vector<std::vector<float>>& out) const;
@@ -165,6 +169,7 @@ private:
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<std::thread> threads;
     bool quit = false;
+    bool paused = false;
     std::atomic<double> rate { 44100.0 };
     std::atomic<double> priority { 0.0 };
     std::atomic<int> pending { 0 };
