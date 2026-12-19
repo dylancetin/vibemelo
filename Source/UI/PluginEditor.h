@@ -38,6 +38,8 @@ public:
 private:
     struct Shell;
     std::unique_ptr<Shell> shell;
+    struct KeyFocusGuard;
+    std::unique_ptr<KeyFocusGuard> keyFocus; // keeps the host's key presses coming to the editor; the key log
     std::unique_ptr<juce::Component> grip; // resize corner, in a host
     /** In a host: sets the resize limits for the display the editor is on now. */
     void fitLimitsToDisplay();

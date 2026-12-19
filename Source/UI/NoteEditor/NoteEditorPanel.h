@@ -41,6 +41,8 @@ public:
 
     /** Gives the keyboard focus to the note canvas (e.g. after a dialog closes). */
     void focusCanvas();
+    /** The note canvas, the component that normally has the keyboard focus. */
+    juce::Component& canvasComponent();
     /** Shows all notes of the active track (the ZoomToFit command). */
     void zoomToFit();
     /** Area of the note canvas inside the panel. */

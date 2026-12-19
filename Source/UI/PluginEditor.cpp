@@ -4,7 +4,10 @@
 #include "UI/Panels/InspectorPanel.h"
 #include "UI/Shell/CommandInfo.h"
 #include "UI/Shell/EditorSize.h"
+#include "UI/Shell/KeyFocusLog.h"
+#include "UI/Shell/KeyRouting.h"
 #include "UI/Shell/MenuModel.h"
+#include "UI/Shell/NativeFocus.h"
 #include "UI/Shell/ShellActions.h"
 #include "UI/Shell/ShellLayout.h"
 #include "UI/Shell/StatusBar.h"
@@ -301,6 +304,193 @@ struct VibeMeloEditor::Shell : private vm::SessionListener, private juce::Change
     bool loadingView = false;
 };
 
+/**
+    Keeps a host's key presses going to the editor (R2-03) and writes the key log (KeyFocusLog.h) when it is on.
+
+    A key press only reaches the editor if (1) the OS delivers it to the editor's native view (on macOS: the view
+    is the first responder of a key window) and (2) JUCE's keyboard focus is on the editor or one of its children.
+    In a host either can be lost without the editor knowing: the host's window resigns key status (JUCE then clears
+    its focus), or another view becomes the first responder while JUCE still thinks a component is focused, so that
+    a click on that component does not ask the OS for the focus again (Component::takeKeyboardFocus returns early).
+    Then every key goes to the host. So, in a host:
+    - a click anywhere in the editor moves JUCE's focus into the editor if it is not there, and makes the native
+      view the first responder again if it is not;
+    - a key that arrives at the wrapper's top-level component without passing the editor (no JUCE focus) is
+      offered to the editor where its focus was last (WrapperKeyBridge).
+    The editor then keeps its keys (editorOwnsKey, R1-13) and leaves the rest to the host as before.
+*/
+struct VibeMeloEditor::KeyFocusGuard final : private juce::MouseListener,
+                                             private juce::FocusChangeListener,
+                                             private juce::KeyListener,
+                                             private juce::Timer
+{
+    KeyFocusGuard (VibeMeloEditor& e, bool inHost)
+        : editor (e), hosted (inHost), bridge (e, [this] (const juce::KeyPress& k) { return routeStrayKey (k); })
+    {
+        bridge.viewIsFirstResponder = [this]
+        {
+            const bool ours = nativefocus::viewIsFirstResponder (editor);
+            if (! ours && keylog::enabled())
+                keylog::write ("stray key at the wrapper left alone: the OS sent it to another view; " + state());
+            return ours;
+        };
+        editor.addMouseListener (this, true);
+        juce::Desktop::getInstance().addFocusChangeListener (this);
+        if (keylog::refresh())
+        {
+            keylog::write ("---- editor opened: " + juce::String (juce::AudioProcessor::getWrapperTypeDescription (editor.processor.wrapperType))
+                           + ", host \"" + juce::String (juce::PluginHostType().getHostDescription()) + "\" (wrapper reports \""
+                           + juce::PluginHostType::hostIdReportedByWrapper + "\"), process "
+                           + juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName()
+                          #ifdef JucePlugin_VersionString
+                           + ", VibeMelo " JucePlugin_VersionString
+                          #endif
+                           + ", " + juce::SystemStats::getJUCEVersion() + ", " + juce::SystemStats::getOperatingSystemName());
+            keylog::write (nativefocus::buildInfo());
+            startTimer (500);
+        }
+    }
+
+    ~KeyFocusGuard() override
+    {
+        stopTimer();
+        moveTap (nullptr);
+        juce::Desktop::getInstance().removeFocusChangeListener (this);
+        editor.removeMouseListener (this);
+        if (keylog::enabled()) keylog::write ("---- editor closed");
+    }
+
+    /** The editor's parents changed (it went into or out of the wrapper's window). */
+    void hierarchyChanged()
+    {
+        if (hosted) bridge.attach();
+        if (keylog::enabled())
+            keylog::write ("editor in " + keylog::describe (editor.getParentComponent()) + (editor.isShowing() ? ", showing" : ", not showing")
+                           + "; stray keys bridged from " + keylog::describe (bridge.attachedTo(), 1) + "; " + state());
+    }
+
+    /** From VibeMeloEditor::keyPressed: a key that came up to the editor and whether it kept it. */
+    void editorKey (const juce::KeyPress& key, bool used)
+    {
+        if (keylog::enabled())
+            keylog::write ("editor got " + keylog::describe (key) + ": " + (used ? "used" : "not ours, goes on to the host"));
+    }
+
+    void resized()
+    {
+        if (! keylog::enabled()) return;
+        keylog::write ("resized to " + juce::String (editor.getWidth()) + "x" + juce::String (editor.getHeight()) + "; " + state());
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<VibeMeloEditor> (&editor)]
+        {
+            if (safe != nullptr && safe->keyFocus != nullptr) keylog::write ("after the resize: " + safe->keyFocus->state());
+        });
+    }
+
+private:
+    VibeMeloEditor& editor;
+    const bool hosted;
+    WrapperKeyBridge bridge;
+    juce::Component::SafePointer<juce::Component> tapped; // the focused component, while logging
+    juce::String lastState;
+
+    juce::String state() const
+    {
+        auto* peer = editor.getPeer();
+        return "JUCE focus " + keylog::describe (juce::Component::getCurrentlyFocusedComponent()) + (editor.hasKeyboardFocus (true) ? " (in this editor)" : "")
+               + "; JUCE peer focused " + (peer != nullptr && peer->isFocused() ? "yes" : "no") + "; native: " + nativefocus::describe (editor);
+    }
+
+    /** Where a key goes that arrived without JUCE focus: where the focus last was in the editor, else the note canvas. */
+    juce::Component* strayKeyTarget() const
+    {
+        if (auto* peer = editor.getPeer())
+            if (auto* last = peer->getLastFocusedSubcomponent(); last != nullptr && (last == &editor || editor.isParentOf (last)) && last->isShowing())
+                return last;
+        auto& canvas = editor.shell->noteEditor.canvasComponent();
+        return canvas.isShowing() ? &canvas : static_cast<juce::Component*> (&editor);
+    }
+
+    bool routeStrayKey (const juce::KeyPress& key)
+    {
+        const juce::String focusBefore = keylog::enabled() ? keylog::describe (juce::Component::getCurrentlyFocusedComponent()) : juce::String();
+        auto* target = strayKeyTarget();
+        if (target->isShowing()) target->grabKeyboardFocus(); // so that the next key goes the normal way
+        const bool used = dispatchKey (target, editor, key);
+        if (keylog::enabled())
+            keylog::write ("stray " + keylog::describe (key) + " at the wrapper (JUCE focus was " + focusBefore + "): offered to "
+                           + keylog::describe (target, 2) + ", " + (used ? "used" : "not ours, goes on to the host"));
+        return used;
+    }
+
+    /** After a click in the editor: the focus belongs here, for JUCE and for the OS. */
+    void claimFocus (const char* why)
+    {
+        if (! hosted || editor.isCurrentlyBlockedByAnotherModalComponent()) return;
+        if (! editor.hasKeyboardFocus (true))
+        {
+            const auto before = keylog::enabled() ? keylog::describe (juce::Component::getCurrentlyFocusedComponent()) : juce::String();
+            strayKeyTarget()->grabKeyboardFocus();
+            if (keylog::enabled())
+                keylog::write (juce::String (why) + ": JUCE focus was " + before + ", now " + keylog::describe (juce::Component::getCurrentlyFocusedComponent()));
+        }
+        if (! nativefocus::viewReceivesKeys (editor))
+            if (auto* peer = editor.getPeer())
+            {
+                const auto before = keylog::enabled() ? nativefocus::describe (editor) : juce::String();
+                peer->grabFocus();
+                if (keylog::enabled()) keylog::write (juce::String (why) + ": native focus was " + before + "; asked for it, now " + nativefocus::describe (editor));
+            }
+    }
+
+    // ---- MouseListener (JUCE has already moved its focus for the click)
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (keylog::enabled()) keylog::write ("mouse down on " + keylog::describe (e.eventComponent, 2) + "; " + state());
+        claimFocus ("mouse down");
+    }
+
+    // After resizing with the grip the host has resized its window too. (Not after other clicks: a button acts on
+    // mouse up and may have opened a window, e.g. a file chooser, that must keep the focus.)
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (e.eventComponent != nullptr && e.eventComponent == editor.grip.get()) claimFocus ("resize grip released");
+    }
+
+    // ---- FocusChangeListener (asynchronous)
+    void globalFocusChanged (juce::Component* focused) override
+    {
+        if (! keylog::enabled()) return;
+        const bool ours = focused != nullptr && (focused == &editor || editor.isParentOf (focused));
+        keylog::write ("JUCE focus -> " + keylog::describe (focused) + (ours ? " (in this editor)" : focused != nullptr ? " (elsewhere)" : ""));
+        moveTap (ours ? focused : nullptr);
+    }
+
+    // ---- KeyListener on the focused component (logging only): every key JUCE gives to the editor passes here first
+    void moveTap (juce::Component* c)
+    {
+        if (tapped.getComponent() == c) return;
+        if (auto* old = tapped.getComponent()) old->removeKeyListener (this);
+        tapped = c;
+        if (c != nullptr) c->addKeyListener (this);
+    }
+
+    bool keyPressed (const juce::KeyPress& key, juce::Component* origin) override
+    {
+        if (keylog::enabled()) keylog::write ("key " + keylog::describe (key) + " to the focused " + keylog::describe (origin, 2));
+        return false;
+    }
+
+    // ---- Timer (logging only): changes of the focus state between events
+    void timerCallback() override
+    {
+        if (! keylog::enabled()) return stopTimer();
+        auto now = state();
+        if (now == lastState) return;
+        lastState = now;
+        keylog::write ("state: " + now);
+    }
+};
+
 VibeMeloEditor::VibeMeloEditor (VibeMeloProcessor& p) : AudioProcessorEditor (p)
 {
     setComponentID (editorComponentId);
@@ -310,6 +500,7 @@ VibeMeloEditor::VibeMeloEditor (VibeMeloProcessor& p) : AudioProcessorEditor (p)
     if (! p.isStandalone() || standaloneBridge().previewHostUi) setHostKeys (detectHostKeys());
     shell = std::make_unique<Shell> (*this, p);
     setLookAndFeel (&shell->lookAndFeel->lookAndFeel);
+    keyFocus = std::make_unique<KeyFocusGuard> (*this, ! p.isStandalone());
 
     // The size is remembered per instance in the session's UI state. The standalone's window does the resizing
     // itself. In a host the editor fits the display it opens on, the host may resize it (VST3), and the editor's
@@ -339,6 +530,7 @@ VibeMeloEditor::VibeMeloEditor (VibeMeloProcessor& p) : AudioProcessorEditor (p)
 VibeMeloEditor::~VibeMeloEditor()
 {
     setLookAndFeel (nullptr);
+    keyFocus.reset();
     grip.reset();
     shell.reset();
 }
@@ -379,13 +571,19 @@ void VibeMeloEditor::fitLimitsToDisplay()
         setResizeLimits (limits.minW, limits.minH, limits.maxW, limits.maxH);
 }
 
-bool VibeMeloEditor::keyPressed (const juce::KeyPress& key) { return handleShortcut (key); }
+bool VibeMeloEditor::keyPressed (const juce::KeyPress& key)
+{
+    const bool used = handleShortcut (key);
+    if (keyFocus != nullptr) keyFocus->editorKey (key, used);
+    return used;
+}
 
 void VibeMeloEditor::mouseDown (const juce::MouseEvent&) { grabKeyboardFocus(); }
 
 void VibeMeloEditor::parentHierarchyChanged()
 {
     AudioProcessorEditor::parentHierarchyChanged();
+    if (keyFocus != nullptr) keyFocus->hierarchyChanged();
     if (isShowing())
         juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<VibeMeloEditor> (this)]
         {
@@ -409,6 +607,7 @@ void VibeMeloEditor::resized()
     if (shell == nullptr) return;
     shell->layoutComponents();
     if (grip != nullptr) grip->setBounds (getLocalBounds().removeFromRight (ResizeGrip::size).removeFromBottom (ResizeGrip::size));
+    if (keyFocus != nullptr) keyFocus->resized();
     // remember any size the limits allow (in a host they can be below the standalone's minimum, see EditorSize)
     const auto* limits = getConstrainer();
     if (limits != nullptr && getWidth() >= limits->getMinimumWidth() && getHeight() >= limits->getMinimumHeight()
