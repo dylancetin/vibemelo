@@ -348,7 +348,17 @@ VM_TEST ("states the host gives in quick succession off the message thread: the 
         documents.push_back (source.document());
     }
 
-    Engine engine (hostedOptions());
+    // Two loads before the message thread gets to either. Then, after the one that is applied has checked that it
+    // is the latest and before it is applied, the host gives a third: that one must win, not be dropped.
+    std::function<void()> whenChecked;
+    int checkedLoads = 0;
+    auto options = hostedOptions();
+    options.deferredLoadCheckedHook = [&]
+    {
+        ++checkedLoads;
+        if (whenChecked) std::exchange (whenChecked, nullptr)();
+    };
+    Engine engine (options);
     SimHost host (engine);
     const auto loadOffThread = [&] (const juce::MemoryBlock& state)
     {
@@ -356,21 +366,11 @@ VM_TEST ("states the host gives in quick succession off the message thread: the 
         std::thread ([&] { loaded = engine.loadState (state.getData(), state.getSize()); }).join();
         CHECK (loaded.wasOk());
     };
-
-    // Two loads before the message thread gets to either. Then, while the first one that is applied is being
-    // applied (between its check and its end), the host gives a third: that one must win, not be dropped.
-    struct Listener : SessionListener
+    whenChecked = [&]
     {
-        std::function<void()> onReset;
-        void documentChanged (const DocumentChange& c) override
-        {
-            if (c.kind == DocumentChange::Kind::Reset && onReset) std::exchange (onReset, nullptr)();
-        }
-    } listener;
-    engine.session().addListener (&listener);
-    listener.onReset = [&]
-    {
+        CHECK (engine.document().tracks.empty()); // the second load is not applied yet
         loadOffThread (states[2]);
+        CHECK (sameDocuments (loadedDocument (saveOffThread (engine)), documents[2]));
         // the third load's apply was queued by now: stop after it
         juce::MessageManager::callAsync ([] { juce::MessageManager::getInstance()->stopDispatchLoop(); });
     };
@@ -378,10 +378,10 @@ VM_TEST ("states the host gives in quick succession off the message thread: the 
     loadOffThread (states[1]);
     CHECK (sameDocuments (loadedDocument (saveOffThread (engine)), documents[1]));
     juce::MessageManager::getInstance()->runDispatchLoop();
-    engine.session().removeListener (&listener);
 
-    CHECK (listener.onReset == nullptr); // the second load was applied (the first one was skipped) ...
-    CHECK (sameDocuments (engine.document(), documents[2])); // ... and then the third, given during that apply
+    CHECK (whenChecked == nullptr); // the second load was applied (the first one was skipped) ...
+    CHECK (checkedLoads == 2);      // ... and then the third, given between the second one's check and its apply
+    CHECK (sameDocuments (engine.document(), documents[2]));
     CHECK (settle (engine));
     CHECK (sameDocuments (loadedDocument (saveOffThread (engine)), documents[2]));
     juce::MemoryBlock onThread;

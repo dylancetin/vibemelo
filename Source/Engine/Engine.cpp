@@ -177,6 +177,7 @@ Engine::Engine (const Options& options)
     pendingLocate.store (nan);
     clock = options.clock;
     watchdogIdleHook = options.watchdogIdleHook;
+    deferredLoadCheckedHook = options.deferredLoadCheckedHook;
     hosted.store (options.hosted);
     theSession.engineHook = [this] (const DocumentChange& c) { documentChanged (c); };
     rebuildSnapshot();
@@ -1823,6 +1824,7 @@ juce::Result Engine::loadState (const void* data, std::size_t size)
             if (pendingLoad != project) return; // a later load (or a load on the message thread) replaced it
             pendingLoad.reset();
         }
+        if (deferredLoadCheckedHook) deferredLoadCheckedHook();
         applyLoadedProject (*project); // a copy: `published` still points to it until the load publishes its own
     });
     return result;

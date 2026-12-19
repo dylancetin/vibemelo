@@ -82,6 +82,9 @@ public:
         /** Tests only: called by the host watchdog (in update()) after it has found the host idle and before it
             ends the take, to simulate a host call that comes in at that moment. */
         std::function<void()> watchdogIdleHook;
+        /** Tests only: called on the message thread by a load deferred from loadState() after it has checked that
+            it is still the latest load and before it applies it, to simulate a host giving another state then. */
+        std::function<void()> deferredLoadCheckedHook;
     };
 
     Engine();
@@ -461,6 +464,7 @@ private:
     std::atomic<std::uint64_t> processCalls { 0 };  // counts process() calls (at their start)
     std::atomic<bool> takeActive { false };         // take.active, readable without owning the recorder
     std::function<void()> watchdogIdleHook;
+    std::function<void()> deferredLoadCheckedHook;
     std::atomic<double> lastBlockMs { 0.0 };        // duration of the last block
     double (*clock)() = nullptr;
     /** Who may use the recorder and the take state: 0 nobody, 1 the audio thread (inside process()), 2 another
