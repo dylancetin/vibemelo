@@ -1,4 +1,5 @@
 #include "EngineTypes.h"
+#include "Core/DSP/Renderer.h"
 #include <juce_events/juce_events.h>
 #include <algorithm>
 #include <unordered_map>
@@ -55,7 +56,32 @@ bool notesEqual (const std::vector<Note>& a, const std::vector<Note>& b)
     return true;
 }
 
-RenderRanges diffForRender (const Document& before, const Document& after)
+namespace
+{
+    /** Widens each range to the runs of notes it overlaps (see vm::noteRuns): an edit in a run, or next to its
+        ends, changes the rendered audio of the whole run. */
+    void widenToRuns (std::vector<TrackRange>& ranges, std::size_t from, const std::vector<SourceRange>& runsBefore,
+                      const std::vector<SourceRange>& runsAfter, double pad)
+    {
+        for (auto i = from; i < ranges.size(); ++i)
+        {
+            auto& r = ranges[i];
+            const double start = r.start, end = r.end; // the range as reported: widening does not chain on
+            for (const auto* runs : { &runsBefore, &runsAfter })
+            {
+                // runs are sorted and disjoint: the first one that ends after start, on while they start before end
+                auto it = std::partition_point (runs->begin(), runs->end(), [start] (const SourceRange& x) { return x.end <= start; });
+                for (; it != runs->end() && it->start < end; ++it)
+                {
+                    r.start = std::min (r.start, it->start - pad);
+                    r.end = std::max (r.end, it->end + pad);
+                }
+            }
+        }
+    }
+}
+
+RenderRanges diffForRender (const Document& before, const Document& after, const std::vector<TrackRange>& reported)
 {
     // A changed note can influence its neighbours (transitions, crossfades), so widen what is re-rendered.
     constexpr double pad = 0.1;
@@ -68,6 +94,9 @@ RenderRanges diffForRender (const Document& before, const Document& after)
             out.addTrack (t.id);
             continue;
         }
+        const auto firstOfTrack = out.ranges.size();
+        for (const auto& r : reported)
+            if (r.track == t.id) out.add (t.id, r.start, r.end);
         auto addNote = [&] (const Note& n, double offset)
         {
             out.add (t.id, n.start - pad, n.end + pad);
@@ -84,19 +113,25 @@ RenderRanges diffForRender (const Document& before, const Document& after)
         if (! removedEqual (old->removedSource, t.removedSource))
             for (const auto* list : { &old->removedSource, &t.removedSource })
                 for (const auto& x : *list) out.add (t.id, x.start + t.offset - pad, x.end + t.offset + pad);
-        if (notesEqual (old->notes, t.notes)) continue;
-        std::unordered_map<NoteId, const Note*> oldById;
-        oldById.reserve (old->notes.size());
-        for (const auto& n : old->notes) oldById[n.id] = &n;
-        for (const auto& n : t.notes)
+        if (! notesEqual (old->notes, t.notes))
         {
-            const auto it = oldById.find (n.id);
-            if (it == oldById.end()) { addNote (n, t.offset); continue; }
-            if (! notesEqual (*it->second, n)) { addNote (*it->second, old->offset); addNote (n, t.offset); }
-            oldById.erase (it);
+            std::unordered_map<NoteId, const Note*> oldById;
+            oldById.reserve (old->notes.size());
+            for (const auto& n : old->notes) oldById[n.id] = &n;
+            for (const auto& n : t.notes)
+            {
+                const auto it = oldById.find (n.id);
+                if (it == oldById.end()) { addNote (n, t.offset); continue; }
+                if (! notesEqual (*it->second, n)) { addNote (*it->second, old->offset); addNote (n, t.offset); }
+                oldById.erase (it);
+            }
+            for (const auto& [id, n] : oldById) addNote (*n, old->offset); // removed notes
         }
-        for (const auto& [id, n] : oldById) addNote (*n, old->offset); // removed notes
+        if (out.ranges.size() > firstOfTrack) widenToRuns (out.ranges, firstOfTrack, noteRuns (old->notes), noteRuns (t.notes), pad);
     }
+    // ranges reported for tracks that are gone or new (whole) are kept as they are
+    for (const auto& r : reported)
+        if (before.findTrack (r.track) == nullptr || after.findTrack (r.track) == nullptr) out.add (r.track, r.start, r.end);
     return out;
 }
 

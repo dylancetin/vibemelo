@@ -1153,6 +1153,25 @@ namespace
     }
 } // namespace
 
+std::vector<SourceRange> noteRuns (const std::vector<Note>& notes)
+{
+    // The renderer joins two notes into a chain when they meet within 0.01 samples (at most 1e-7 s at 96 kHz);
+    // a run joins them within a microsecond, so it always holds the whole chain.
+    constexpr double tolerance = 1.0e-6;
+    std::vector<SourceRange> spans;
+    spans.reserve (notes.size());
+    for (const auto& n : notes)
+        if (std::isfinite (n.start) && std::isfinite (n.end) && n.end >= n.start) spans.push_back ({ n.start, n.end });
+    std::sort (spans.begin(), spans.end(), [] (const SourceRange& a, const SourceRange& b) { return a.start < b.start; });
+    std::vector<SourceRange> runs;
+    for (const auto& s : spans)
+    {
+        if (! runs.empty() && s.start <= runs.back().end + tolerance) runs.back().end = std::max (runs.back().end, s.end);
+        else runs.push_back (s);
+    }
+    return runs;
+}
+
 bool renderTrack (const RenderRequest& r, std::vector<std::vector<float>>& out, const std::function<bool()>& shouldCancel)
 {
     const double sr = r.sampleRate > 0.0 ? r.sampleRate : 44100.0;

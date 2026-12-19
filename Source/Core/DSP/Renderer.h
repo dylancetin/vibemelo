@@ -53,4 +53,16 @@ struct RenderRequest
         between them transients are kept at original speed and the rest takes up the difference.
 */
 bool renderTrack (const RenderRequest&, std::vector<std::vector<float>>& out, const std::function<bool()>& shouldCancel = {});
+
+/**
+    Timeline extents [start, end) of the runs of notes that join each other on the timeline (one starts where
+    the previous ends, or earlier), sorted by start; a note that joins no other is a run of its own.
+
+    renderTrack resynthesises notes that join on the timeline and in the source as one chain, and lays the
+    synthesis marks of a chain from its start: an edit to one note of a chain, or to the audio right next to
+    one of its ends, changes the audio of the whole chain (R2-06). A run is the chain or a little more (notes
+    that join only on the timeline). Whoever renders only the ranges an edit touched must widen every range
+    to the runs it overlaps, in the notes before the edit and in the notes after it.
+*/
+std::vector<SourceRange> noteRuns (const std::vector<Note>& notes);
 } // namespace vm

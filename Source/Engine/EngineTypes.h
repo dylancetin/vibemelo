@@ -107,8 +107,10 @@ StereoGain trackMixGain (const Track&, bool anySolo);
 bool notesEqual (const Note&, const Note&);
 bool notesEqual (const std::vector<Note>&, const std::vector<Note>&);
 
-/** Timeline ranges that must be re-rendered to get from one document to another (see RenderRanges). */
-RenderRanges diffForRender (const Document& before, const Document& after);
+/** Timeline ranges that must be re-rendered to get from one document to another (see RenderRanges), plus the
+    ranges an edit reported. Every range is widened to the runs of notes it overlaps before and after (see
+    vm::noteRuns): the renderer synthesises a run as one, so an edit anywhere in it changes all of it (R2-06). */
+RenderRanges diffForRender (const Document& before, const Document& after, const std::vector<TrackRange>& reported = {});
 
 /** True when no MessageManager exists (tests, command line tool) or the caller is on the message thread. */
 bool isMessageThreadOrNone();
