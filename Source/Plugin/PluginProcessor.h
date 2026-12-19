@@ -15,8 +15,14 @@
     as a .vibemelo file), so a host session reopens with all edits. The standalone does not use the plugin
     state (it would put whole projects into the app's settings file); it works with project files through
     vm::Engine::saveProject / loadProject.
-    In a host, every change of the project is reported with updateHostDisplay (debounced by the engine, see
-    vm::Engine::setHostStateChangedCallback), so the host knows its project has unsaved changes.
+    In a host, every change of the project is reported to the host (debounced by the engine, see
+    vm::Engine::setHostStateChangedCallback), so the host knows its project has unsaved changes and saves or
+    autosaves the current state:
+    - VST3 (and other non-AU wrappers): updateHostDisplay with nonParameterStateChanged (IComponentHandler2::setDirty).
+    - AU: a change of the one parameter VibeMelo has, the hidden "edit revision" (stateRevisionParameter). Logic
+      running AUs out of process ignores kAudioUnitProperty_ClassInfo notifications (R3-01, R3-02), but a parameter
+      change is what every AU host watches. The parameter is not automatable, its value means nothing, and a value
+      the host writes into it (automation, presets, undo, the generic controls view) is ignored.
 */
 class VibeMeloProcessor : public juce::AudioProcessor
 {
@@ -55,8 +61,15 @@ public:
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
 
+    /** The AU's "edit revision" parameter (see the class comment); nullptr in the other formats. */
+    juce::AudioProcessorParameter* stateRevisionParameter() const noexcept { return stateRevision; }
+
 private:
+    void hostStateChanged(); // message thread, from the engine's update()
+
     vm::Engine theEngine;
+    juce::AudioProcessorParameter* stateRevision = nullptr; // owned by the parameter tree
+    int stateRevisionCount = 0;                            // bumps so far (message thread)
     std::atomic<bool> monoOutput { false }; // see hasMonoOutput
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VibeMeloProcessor)
 };
