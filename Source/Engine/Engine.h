@@ -276,15 +276,18 @@ public:
         keeps no verdict, also where that tail runs on past other transferred regions' places.
         A start at a place where the transferred audio started after digital silence is that region in place and
         is not compared (copies of a region elsewhere in the transfer are not taken for a move).
-        Where the input passes through, only the very same audio (correlation above 0.999 for 100 ms) brings the
-        edits back: audio the host stretches throughout (elastic audio switched on for the track) correlates well
-        here and there and would otherwise switch back and forth (R3-06). Clear sound in the host (above -40 dBFS)
+        Where the input passes through, the same audio brings the edits back only if its lag against the
+        transferred audio (the peak of their cross-correlation, within +-0.5 ms) stays put for 80 ms: a fixed
+        change (a sample of delay, a low cut, a little noise) keeps it still, audio the host stretches throughout
+        (elastic audio switched on for the track) drifts through it; it correlates well here and there and would
+        otherwise switch back and forth (R3-06). Clear sound in the host (above -40 dBFS)
         where the transfer recorded only room tone 40 dB below it is other audio as well.
         Limits: there is no check in a session at another sample rate than the transfer; overlapping transferred
-        tracks are compared as their sum; the first 20-40 ms of a moved region play the old edits (and 100 ms
+        tracks are compared as their sum; the first 20-40 ms of a moved region play the old edits (and 80 ms
         play unedited where it matches again, e.g. at each edge between moved and unmoved parts of a comped take);
         audio the host stretches plays the edits until it is first found to differ (where it barely differs yet,
-        near the start of the stretch).
+        near the start of the stretch); a stretch by less than about 0.1 % may come back to the edits now and
+        then (its lag drifts too slowly to tell).
         Processing before the plugin that shifts the phase a lot below 1.5 kHz (an all-pass, a chorus) can still
         be judged as other audio. A region cut short in the host is reported only on realtime playback; a moved
         region is found by its content only if playback reaches its start, and only without noise before the
@@ -578,7 +581,16 @@ private:
         double sxx = 0.0, syy = 0.0, sxy = 0.0;
         double recorded = 0.0; // samples of the window where the reference was recorded
         int count = 0;
-        int mismatchRun = 0, matchRun = 0;
+        int mismatchRun = 0;
+        // Cross-correlation of the input with the reference at lags -matchLag..matchLag (see checkHostMatch): the
+        // input is taken matchLag samples late, so every lag needs only reference samples already seen.
+        static constexpr int maxLag = 48;
+        std::array<double, 2 * maxLag + 1> sxyLag {};          // of the window, at lag index j (lag j - matchLag)
+        std::array<double, 2 * (2 * maxLag + 1)> yRecent {};    // low-passed reference, twice (no wrap when read)
+        std::array<double, 2 * maxLag + 1> xRecent {};         // low-passed input (index as yRecent)
+        int recentAt = 0;
+        int lagRun = 0; // where the input passes through: same windows in a row whose peak lags lie within ...
+        double runLagLow = 0.0, runLagHigh = 0.0; // ... these (samples)
         bool sameSeen = false; // a window said "same audio" ...
         int differentSinceSame = 0; // ... and this many said "different" since
         bool cut = false;      // an offline render went on from matching audio into digital silence (see checkHostMatch)
@@ -622,6 +634,8 @@ private:
     std::int64_t matchCellSamples = 22050;
     int matchWindow = 882;
     double matchLowpass = 0.2; // one-pole coefficient
+    int matchLag = 22;              // samples (<= MatchStream::maxLag)
+    double matchLagTolerance = 3.0; // samples
 
     JUCE_DECLARE_NON_COPYABLE (Engine)
 };

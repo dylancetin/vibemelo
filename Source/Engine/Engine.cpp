@@ -79,12 +79,16 @@ constexpr double matchSilent = 1.0e-10;     // mean square (-100 dBFS): this qui
 constexpr double matchRho = 0.8;            // |correlation| above this: the same audio (gain and polarity do not matter)
 constexpr double mismatchRho = 0.5;         // below this: different audio
 constexpr double mismatchNear = 1.0;        // seconds: a mismatch this close to an acknowledged one is not reported again
-constexpr int mismatchWindows = 2;          // consecutive different windows before the input is passed through ...
-constexpr int matchWindows = 3;             // ... and same windows before the edits are played again
-constexpr double returnRho = 0.999;         // where the input passes through, only a correlation this close (the very
-constexpr int returnWindows = 5;            // same audio) this many windows in a row brings the edits back: audio the
-                                            // host stretches (Logic's Flex) correlates well for a few windows here and
-                                            // there, e.g. a sustained vowel a period late (R3-06)
+constexpr int mismatchWindows = 2;          // consecutive different windows before the input is passed through
+// Where the input passes through, same windows bring the edits back only if the input's lag against the
+// transferred audio (the peak of their cross-correlation) stays put: a fixed change (a delay, a filter, noise)
+// keeps it where it is, audio the host stretches (Logic's Flex) drifts through it. A stretched sustained vowel
+// correlates well wherever it is a whole number of periods late, which without this would switch back and forth (R3-06).
+// (A low cut leads a low note by up to ~0.5 ms, and by less as the note rises: its lag moves a little too.)
+constexpr int returnWindows = 4;            // same windows in a row ...
+constexpr double returnLagRange = 5.0e-4;   // seconds: ... whose peak lag lies inside +- this ...
+constexpr double returnLagDrift = 7.0e-5;   // seconds: ... and moves by at most this much across them
+                                            // (a stretch by 0.4 % moves it by 8e-5 s per window, 2.4e-4 s across them)
 constexpr double loudOverQuiet = 1.0e-4;    // the input 40 dB above what was recorded ...
 constexpr double loudInput = 1.0e-4;        // ... and above -40 dBFS (mean square): other audio
 constexpr double mutedRatio = 1.0e-5;       // the input this far (50 dB) below loud transferred audio: other audio
@@ -1342,6 +1346,8 @@ void Engine::prepare (double newRate, int maxBlockSize)
     matchCellSamples = std::max<std::int64_t> (1, std::llround (matchCellSeconds * newRate));
     matchWindow = std::max (256, int (std::lround (matchWindowSeconds * newRate)));
     matchLowpass = 1.0 - std::exp (-2.0 * 3.141592653589793 * matchLowpassHz / newRate);
+    matchLag = std::clamp (int (std::lround (returnLagRange * newRate)), 2, MatchStream::maxLag);
+    matchLagTolerance = std::max (1.0, returnLagDrift * newRate);
     playPos = (std::int64_t) std::llround (position * newRate);
     wasActive = false;
     coverState = 0.0f;
@@ -1529,11 +1535,13 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
     const double sr = audioRate.load (std::memory_order_relaxed);
     const int window = matchWindow;
     const double c = matchLowpass;
+    const int lag = matchLag, lags = 2 * matchLag + 1;
     for (int i = 0; i < n;)
     {
         const int count = std::min (n - i, window - s.count);
         double sxx = 0.0, syy = 0.0, sxy = 0.0, recorded = 0.0;
         double x1 = s.x1, x2 = s.x2, y1 = s.y1, y2 = s.y2;
+        int at = s.recentAt;
         for (int k = i; k < i + count; ++k)
         {
             recorded += known[k];
@@ -1545,7 +1553,15 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             sxx += x2 * x2;
             syy += y2 * y2;
             sxy += x2 * y2;
+            // the input lag samples ago against the reference lag - j samples later than it (j = 0..2 lag)
+            at = at == 0 ? lags - 1 : at - 1;
+            s.yRecent[std::size_t (at)] = s.yRecent[std::size_t (at + lags)] = y2;
+            s.xRecent[std::size_t (at)] = x2;
+            const double late = s.xRecent[std::size_t ((at + lag) % lags)];
+            const double* y = s.yRecent.data() + at; // y[j]: the reference j samples ago
+            for (int j = 0; j < lags; ++j) s.sxyLag[std::size_t (j)] += late * y[j];
         }
+        s.recentAt = at;
         s.x1 = x1, s.x2 = x2, s.y1 = y1, s.y2 = y2;
         s.sxx += sxx;
         s.syy += syy;
@@ -1559,6 +1575,8 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
         const double ex = s.sxx / s.count, ey = s.syy / s.count;
         int evidence = 0; // 1 same audio, -1 different, 0 too quiet to tell
         bool decisive = false;
+        double peakLag = 0.0; // where evidence is 1: the input's lag (samples) at the peak of the cross-correlation ...
+        bool peakInside = false; // ... if that lies inside -matchLag..matchLag
         if (std::max (ex, ey) > matchLoud)
         {
             if (ex < matchSilent)
@@ -1573,7 +1591,22 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
                 // Signed: a moved sustained vowel correlates with the original by about cos(phase), so |rho| would
                 // call stretches of a moved region the same audio. A polarity flip therefore counts as other audio.
                 const double rho = s.sxy / std::sqrt (s.sxx * s.syy);
-                evidence = rho > returnRho ? 2 : rho > matchRho ? 1 : (rho < mismatchRho ? -1 : 0);
+                evidence = rho > matchRho ? 1 : (rho < mismatchRho ? -1 : 0);
+                if (evidence > 0)
+                {
+                    const auto& v = s.sxyLag;
+                    int j = 0;
+                    for (int q = 1; q < lags; ++q)
+                        if (v[std::size_t (q)] > v[std::size_t (j)]) j = q;
+                    if (j > 0 && j < lags - 1)
+                    {
+                        // (parabolic interpolation between the lags)
+                        const double a = v[std::size_t (j - 1)], b = v[std::size_t (j)], d = v[std::size_t (j + 1)];
+                        const double curve = a - 2.0 * b + d;
+                        peakLag = double (j - lag) + (curve < 0.0 ? std::clamp (0.5 * (a - d) / curve, -0.5, 0.5) : 0.0);
+                        peakInside = true;
+                    }
+                }
             }
             else if (ex < ey * mutedRatio)
                 evidence = -1; // loud transferred audio, next to nothing in the host (moved away, noise before the plugin)
@@ -1587,11 +1620,11 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             // and the low-pass's decay after it, may say "different" once.) The input passes through for the rest
             // of this render, but that is not news (nothing moved), and no verdict is kept for the place.
             s.cut = renderCut = true;
-            s.matchRun = s.mismatchRun = 0;
+            s.mismatchRun = s.lagRun = 0;
         }
         else if (evidence < 0)
         {
-            s.matchRun = 0;
+            s.lagRun = 0;
             ++s.differentSinceSame;
             if (++s.mismatchRun >= (decisive ? 1 : mismatchWindows) && ! m.mismatch)
             {
@@ -1605,10 +1638,28 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             s.sameSeen = true;
             s.differentSinceSame = 0;
             s.cut = renderCut = false;
-            // where the input passes through, only the very same audio brings the edits back (see returnRho)
-            s.matchRun = m.mismatch && evidence < 2 ? 0 : s.matchRun + 1;
-            if (s.matchRun >= (m.mismatch ? returnWindows : matchWindows)) m.mismatch = false;
+            if (m.mismatch)
+            {
+                // where the input passes through: back to the edits once the peak lag has stayed put (see returnWindows)
+                if (! peakInside)
+                    s.lagRun = 0;
+                else if (s.lagRun == 0 || std::max (s.runLagHigh, peakLag) - std::min (s.runLagLow, peakLag) > matchLagTolerance)
+                {
+                    s.lagRun = 1;
+                    s.runLagLow = s.runLagHigh = peakLag;
+                }
+                else
+                {
+                    ++s.lagRun;
+                    s.runLagLow = std::min (s.runLagLow, peakLag);
+                    s.runLagHigh = std::max (s.runLagHigh, peakLag);
+                }
+                if (s.lagRun >= returnWindows) m.mismatch = false;
+            }
+            else
+                s.lagRun = 0;
         }
+        s.sxyLag.fill (0.0);
         s.sxx = s.syy = s.sxy = s.recorded = 0.0;
         s.count = 0;
         // decayed low-pass states are flushed to zero (no denormals where the caller does not flush them)

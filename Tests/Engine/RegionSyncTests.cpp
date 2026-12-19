@@ -352,6 +352,53 @@ void checkHarmless (Take& take)
     }
 }
 
+/** Seconds of the samples [a, b) of out that are not exactly what the host played with the check off, counting
+    only where the input is louder than -40 dBFS (the room tone between phrases may pass through until the next one). */
+double uneditedSeconds (const std::vector<float>& out, const std::vector<float>& unchecked, const std::vector<float>& input, std::int64_t a,
+                        std::int64_t b)
+{
+    std::int64_t n = 0;
+    for (auto p = a; p < b; ++p)
+        if (std::abs (input[std::size_t (p)]) > 0.01f && out[std::size_t (p)] != unchecked[std::size_t (p)]) ++n;
+    return double (n) / rate;
+}
+
+/** For each harmless change: once the input passes through after a move, the edits come back for the audio in
+    place with that change (R3-06): in one playback where the take's first part (up to `split`) is moved by 0.21 s
+    and the rest is in place (a comped take), and on the playback after the region was moved away and back. */
+void checkReturnsAfterMove (Take& take, std::int64_t split)
+{
+    std::vector<float> x ((std::size_t) take.length());
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = take.original ((std::int64_t) i);
+    const auto end = (std::int64_t) take.melody->numFrames();
+    for (auto& [name, changed] : harmlessChanges (x))
+    {
+        const auto input = sampled (changed);
+        take.engine.setHostMatchCheck (false);
+        const auto unchecked = take.host.play (0, take.length(), input);
+        take.engine.setHostMatchCheck (true);
+
+        take.engine.prepare (rate, blockSize); // (forget the verdicts)
+        auto before = take.engine.hostMismatch().serial;
+        const auto comped = [&] (std::int64_t p) { return p < split ? take.original (p - at (0.21)) : input (p); };
+        const auto out = take.host.play (0, take.length(), comped);
+        const bool found = take.engine.hostMismatch().serial > before;
+        const double afterMoved = uneditedSeconds (out[0], unchecked[0], changed, split, end);
+
+        take.engine.prepare (rate, blockSize);
+        before = take.engine.hostMismatch().serial;
+        take.host.play (0, take.length(), take.shifted (2.0));
+        const bool foundAway = take.engine.hostMismatch().serial > before;
+        const auto back = take.host.play (0, take.length(), input);
+        const double moved = uneditedSeconds (back[0], unchecked[0], changed, 0, end);
+        std::printf ("    %s: unedited sound in place after the moved part %.3f s, after moving back %.3f s\n", name, afterMoved, moved);
+        CHECK (found && foundAway);
+        // (the edits come back after 80 ms of the same audio: a little more where a note starts with a glide)
+        CHECK (afterMoved < 0.2);
+        CHECK (moved < 0.2);
+    }
+}
+
 /** The take played with its polarity flipped is other audio: reported, and passed through after the detection
     (a moved sustained vowel correlates with the original by about cos(phase), so |correlation| would call
     stretches of a moved region the same audio). */
@@ -387,6 +434,14 @@ VM_TEST ("region sync: a sample of delay, a little noise or a low cut are the sa
     CHECK (take.engine.hostMismatch().serial == before + 1);
     CHECK (worstOver (out[0], 0, at (0.1), at (1.79), nudged) == 0.0);
     checkPolarityFlipPassesThrough (take);
+}
+
+VM_TEST ("region sync: after a move, the edits come back for audio in place with a sample of delay, a little noise or a low cut (R3-06)")
+{
+    Take take (breathyMelody());
+    CHECK (take.record());
+    if (take.id == 0) return;
+    checkReturnsAfterMove (take, at (0.84));
 }
 
 VM_TEST ("region sync: the real vocal replayed with small changes is the same audio, moved it is not (needs the test vocal)")
@@ -427,6 +482,7 @@ VM_TEST ("region sync: the real vocal replayed with small changes is the same au
     std::printf ("    moved by 0.21 s: %.1f %% of the singing passes through\n", loud > 0 ? 100.0 * double (through) / double (loud) : 0.0);
     CHECK (loud > 0 && double (through) > 0.8 * double (loud));
     checkPolarityFlipPassesThrough (take);
+    checkReturnsAfterMove (take, at (5.9));
 
     // The phrase at 3.9-5.9 s moved 0.4 s later into the breath gap after it (5.95-6.55 s): digital silence where
     // it was, the rest of the take in place. The moved phrase passes through, it does not play the old place's edits.
