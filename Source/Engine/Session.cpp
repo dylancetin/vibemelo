@@ -55,8 +55,7 @@ DocumentChange Session::describe (const ProjectState& before, const ProjectState
         c.trackListChanged = c.trackPropertiesChanged = c.contextChanged = c.masterLevelChanged = true;
         return c;
     }
-    c.ranges = diffForRender (a, b).ranges;
-    c.ranges.insert (c.ranges.end(), reported.ranges.begin(), reported.ranges.end());
+    c.ranges = diffForRender (a, b, reported.ranges).ranges;
 
     c.trackListChanged = a.tracks.size() != b.tracks.size();
     for (std::size_t i = 0; i < b.tracks.size() && ! c.trackListChanged; ++i)
