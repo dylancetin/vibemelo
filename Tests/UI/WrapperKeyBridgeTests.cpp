@@ -4,6 +4,7 @@
 #include "UI/Shell/CommandInfo.h"
 #include "UI/Shell/KeyFocusLog.h"
 #include "UI/Shell/KeyRouting.h"
+#include "UI/Shell/NativeFocus.h"
 
 using namespace vm::ui;
 using juce::KeyPress;
@@ -46,7 +47,7 @@ VM_TEST ("dispatchKey offers a key from the start up to the editor and no furthe
     CHECK (dispatchKey (&w.canvas, w.editor, KeyPress (KeyPress::deleteKey)));
     CHECK ((w.canvas.seen == std::vector<int> { KeyPress::deleteKey }) && (w.editor.seen == std::vector<int> { KeyPress::deleteKey }));
 
-    CHECK (! dispatchKey (&w.canvas, w.editor, KeyPress ('4')));
+    CHECK (! dispatchKey (&w.canvas, w.editor, KeyPress ('q')));
     CHECK (w.holder.seen.empty()); // the wrapper is the host's side: never offered
 
     w.canvas.wanted = [] (const KeyPress&) { return true; };
@@ -68,21 +69,67 @@ VM_TEST ("dispatchKey ignores a start outside the editor")
 VM_TEST ("A stray key at the wrapper goes to the editor, which keeps its keys and leaves the rest to the host (R2-03, R1-13)")
 {
     Wrapper w;
-    // the editor as the plugin has it: Delete with nothing to delete still belongs to it; digits are the host's
+    // the editor as the plugin has it: Delete with nothing to delete still belongs to it, and so does a tool's digit
+    // (in Logic the digits never get here: Logic takes them first); a key no command is bound to is the host's
     Commands commands;
     commands.set (Command::Delete, [] {}, [] { return false; });
+    commands.set (Command::ToolPitchDrift, [] {});
     w.editor.wanted = [&commands] (const KeyPress& k) { return editorOwnsKey (k, commands); };
 
     WrapperKeyBridge bridge (w.editor, [&w] (const KeyPress& k) { return dispatchKey (&w.canvas, w.editor, k); });
-    bridge.editorHasFocus = [] { return false; }; // nothing has JUCE's focus: JUCE gives the key to the wrapper
+    bridge.editorHasFocus = [] { return false; };       // nothing has JUCE's focus: JUCE gives the key to the wrapper
+    bridge.viewIsFirstResponder = [] { return true; };  // the OS sent the key to the editor's view
     bridge.attach();
     CHECK (bridge.attachedTo() == &w.holder);
 
     CHECK (bridge.keyPressed (KeyPress (KeyPress::deleteKey), &w.holder));    // kept: Logic must not delete its region
     CHECK (bridge.keyPressed (KeyPress (KeyPress::backspaceKey), &w.holder));
     CHECK (bridge.keyPressed (KeyPress (KeyPress::upKey), &w.holder));
-    CHECK (! bridge.keyPressed (KeyPress ('4'), &w.holder));                   // not ours: on to the host
-    CHECK (w.canvas.seen.size() == 4); // the canvas (where the focus was) is asked first
+    CHECK (bridge.keyPressed (KeyPress ('4'), &w.holder));                     // the Pitch Drift tool's key
+    CHECK (! bridge.keyPressed (KeyPress ('q'), &w.holder));                   // bound to nothing: on to the host
+    CHECK (w.canvas.seen.size() == 5); // the canvas (where the focus was) is asked first
+}
+
+VM_TEST ("A stray key is left alone while another view is the window's first responder, e.g. a host's text field")
+{
+    Wrapper w;
+    Commands commands;
+    commands.set (Command::Delete, [] {}, [] { return true; });
+    commands.set (Command::Undo, [] {}, [] { return true; });
+    w.editor.wanted = [&commands] (const KeyPress& k) { return editorOwnsKey (k, commands); };
+
+    int routed = 0;
+    WrapperKeyBridge bridge (w.editor, [&] (const KeyPress& k) { ++routed; return dispatchKey (&w.canvas, w.editor, k); });
+    bridge.editorHasFocus = [] { return false; };
+    bool firstResponder = false; // macOS offered the key to every view through performKeyEquivalent:
+    bridge.viewIsFirstResponder = [&firstResponder] { return firstResponder; };
+    bridge.attach();
+
+    // keys the editor owns: they still go to the host's field
+    for (const auto& key : { KeyPress (KeyPress::leftKey), KeyPress (KeyPress::homeKey), KeyPress (KeyPress::deleteKey),
+                             KeyPress (KeyPress::backspaceKey), KeyPress ('z', juce::ModifierKeys::commandModifier, 0) })
+        CHECK (! bridge.keyPressed (key, &w.holder));
+    CHECK (routed == 0 && w.canvas.seen.empty() && w.editor.seen.empty());
+
+    firstResponder = true; // the user clicked the editor again: its view is the first responder
+    CHECK (bridge.keyPressed (KeyPress (KeyPress::leftKey), &w.holder));
+    CHECK (routed == 1);
+}
+
+VM_TEST ("By default a stray key is left alone while the editor has no native view")
+{
+    Wrapper w; // components on no desktop: no peer, no first responder
+    w.editor.wanted = [] (const KeyPress&) { return true; };
+    CHECK (! nativefocus::viewIsFirstResponder (w.editor));
+    CHECK (! nativefocus::viewReceivesKeys (w.editor));
+    CHECK (nativefocus::buildInfo().startsWith ("built with"));
+
+    int routed = 0;
+    WrapperKeyBridge bridge (w.editor, [&routed] (const KeyPress&) { ++routed; return true; });
+    bridge.editorHasFocus = [] { return false; };
+    bridge.attach();
+    CHECK (! bridge.keyPressed (KeyPress (KeyPress::deleteKey), &w.holder));
+    CHECK (routed == 0);
 }
 
 VM_TEST ("A key that came through the editor is not offered to it again")

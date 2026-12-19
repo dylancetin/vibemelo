@@ -32,12 +32,19 @@ public:
     juce::Component* attachedTo() const { return top.getComponent(); }
 
     /** A key at the top-level component: the editor's if it did not come through the editor (the editor has no
-        focus) and no dialog is in front; otherwise left alone, so a key the editor declined goes on to the host. */
+        focus), the OS sent it to the editor's native view (not to another view of the window, e.g. a host's text
+        field) and no dialog is in front; otherwise left alone, so a key the editor declined or a key meant for
+        another view goes on to the host. */
     bool keyPressed (const juce::KeyPress&, juce::Component* origin) override;
 
     /** Tests only: how the bridge tells whether the key came through the editor. Default: the editor or one of its
         children has the keyboard focus. */
     std::function<bool()> editorHasFocus;
+
+    /** How the bridge tells whether the OS meant the key for the editor's native view. Default:
+        nativefocus::viewIsFirstResponder (editor), so false while the editor is in no window. Tests replace it; the
+        editor wraps it to log refusals. */
+    std::function<bool()> viewIsFirstResponder;
 
 private:
     void detach();

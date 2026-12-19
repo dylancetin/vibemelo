@@ -327,6 +327,13 @@ struct VibeMeloEditor::KeyFocusGuard final : private juce::MouseListener,
     KeyFocusGuard (VibeMeloEditor& e, bool inHost)
         : editor (e), hosted (inHost), bridge (e, [this] (const juce::KeyPress& k) { return routeStrayKey (k); })
     {
+        bridge.viewIsFirstResponder = [this]
+        {
+            const bool ours = nativefocus::viewIsFirstResponder (editor);
+            if (! ours && keylog::enabled())
+                keylog::write ("stray key at the wrapper left alone: the OS sent it to another view; " + state());
+            return ours;
+        };
         editor.addMouseListener (this, true);
         juce::Desktop::getInstance().addFocusChangeListener (this);
         if (keylog::refresh())
@@ -339,6 +346,7 @@ struct VibeMeloEditor::KeyFocusGuard final : private juce::MouseListener,
                            + ", VibeMelo " JucePlugin_VersionString
                           #endif
                            + ", " + juce::SystemStats::getJUCEVersion() + ", " + juce::SystemStats::getOperatingSystemName());
+            keylog::write (nativefocus::buildInfo());
             startTimer (500);
         }
     }
@@ -349,7 +357,7 @@ struct VibeMeloEditor::KeyFocusGuard final : private juce::MouseListener,
         moveTap (nullptr);
         juce::Desktop::getInstance().removeFocusChangeListener (this);
         editor.removeMouseListener (this);
-        keylog::write ("---- editor closed");
+        if (keylog::enabled()) keylog::write ("---- editor closed");
     }
 
     /** The editor's parents changed (it went into or out of the wrapper's window). */
@@ -420,9 +428,10 @@ private:
         if (! hosted || editor.isCurrentlyBlockedByAnotherModalComponent()) return;
         if (! editor.hasKeyboardFocus (true))
         {
-            const auto before = keylog::describe (juce::Component::getCurrentlyFocusedComponent());
+            const auto before = keylog::enabled() ? keylog::describe (juce::Component::getCurrentlyFocusedComponent()) : juce::String();
             strayKeyTarget()->grabKeyboardFocus();
-            keylog::write (juce::String (why) + ": JUCE focus was " + before + ", now " + keylog::describe (juce::Component::getCurrentlyFocusedComponent()));
+            if (keylog::enabled())
+                keylog::write (juce::String (why) + ": JUCE focus was " + before + ", now " + keylog::describe (juce::Component::getCurrentlyFocusedComponent()));
         }
         if (! nativefocus::viewReceivesKeys (editor))
             if (auto* peer = editor.getPeer())
@@ -467,7 +476,7 @@ private:
 
     bool keyPressed (const juce::KeyPress& key, juce::Component* origin) override
     {
-        keylog::write ("key " + keylog::describe (key) + " to the focused " + keylog::describe (origin, 2));
+        if (keylog::enabled()) keylog::write ("key " + keylog::describe (key) + " to the focused " + keylog::describe (origin, 2));
         return false;
     }
 

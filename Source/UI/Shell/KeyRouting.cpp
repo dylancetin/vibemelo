@@ -1,4 +1,5 @@
 #include "KeyRouting.h"
+#include "NativeFocus.h"
 
 namespace vm::ui
 {
@@ -17,6 +18,7 @@ bool dispatchKey (juce::Component* start, juce::Component& last, const juce::Key
 WrapperKeyBridge::WrapperKeyBridge (juce::Component& e, std::function<bool (const juce::KeyPress&)> r) : editor (e), route (std::move (r))
 {
     editorHasFocus = [this] { return editor.hasKeyboardFocus (true); };
+    viewIsFirstResponder = [this] { return nativefocus::viewIsFirstResponder (editor); };
 }
 
 WrapperKeyBridge::~WrapperKeyBridge() { detach(); }
@@ -43,6 +45,10 @@ void WrapperKeyBridge::attach()
 bool WrapperKeyBridge::keyPressed (const juce::KeyPress& key, juce::Component*)
 {
     if (route == nullptr || editorHasFocus()) return false; // it came through the editor, which left it for the host
+    // macOS offers special keys (arrows, Home/End, Return, Delete, Cmd combinations) to every view of the key window
+    // through performKeyEquivalent: before the first responder sees them, and JUCE takes them then. While another
+    // view is the first responder (a host's text field in the same window) the key is that view's: leave it alone.
+    if (viewIsFirstResponder == nullptr || ! viewIsFirstResponder()) return false;
     if (editor.isCurrentlyBlockedByAnotherModalComponent()) return false;
     return route (key);
 }
