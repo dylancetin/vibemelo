@@ -251,6 +251,10 @@ EmptyState::~EmptyState() { ctx.session.removeListener (this); }
 
 bool EmptyState::shouldShow() const { return ctx.session.document().tracks.empty(); }
 
+bool EmptyState::showsMonoNote() const { return ! ctx.standalone && ctx.engine.jobs().empty() && isMonoInstance && isMonoInstance(); }
+
+int EmptyState::preferredHeight() const { return (ctx.standalone ? 228 : 296) + (showsMonoNote() ? monoNoteHeight : 0); }
+
 void EmptyState::setFileDragActive (bool active)
 {
     if (dragActive == active) return;
@@ -275,7 +279,8 @@ void EmptyState::changed()
 void EmptyState::resized()
 {
     const int w = juce::jmin (getWidth() - 48, action.idealWidth (30) + 14);
-    action.setBounds (getLocalBounds().withSizeKeepingCentre (juce::jmax (40, w), 30).withY (getHeight() - 30 - 26));
+    const int bottom = getHeight() - (showsMonoNote() ? monoNoteHeight : 0);
+    action.setBounds (getLocalBounds().withSizeKeepingCentre (juce::jmax (40, w), 30).withY (bottom - 30 - 26));
 }
 
 void EmptyState::paint (juce::Graphics& g)
@@ -288,6 +293,23 @@ void EmptyState::paint (juce::Graphics& g)
 
     auto r = getLocalBounds().reduced (28, 24);
     const auto jobs = ctx.engine.jobs();
+    if (showsMonoNote())
+    {
+        // below the steps and the button: a separator line and the note
+        auto note = r.removeFromBottom (monoNoteHeight - 14);
+        r.removeFromBottom (14);
+        g.setColour (theme::outline);
+        g.fillRect (note.getX(), note.getY() - 1, note.getWidth(), 1);
+        note.removeFromTop (10);
+        g.setColour (theme::accent);
+        g.fillRoundedRectangle (note.removeFromLeft (3).withTrimmedBottom (4).toFloat(), 1.5f);
+        note.removeFromLeft (10);
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (12.0f));
+        g.drawFittedText ("This instance edits one channel. In dual mono on a stereo track, left and right are separate instances: "
+                          "transfer and edit each one, or insert VibeMelo as Stereo to edit both together.",
+                          note, juce::Justification::topLeft, 4, 1.0f);
+    }
     drawIcon (g, jobs.empty() ? (ctx.standalone ? Icon::Drop : Icon::Record) : Icon::Note, r.removeFromTop (34).toFloat().withSizeKeepingCentre (30.0f, 30.0f),
               jobs.empty() && ! ctx.standalone ? theme::record : theme::accent);
     r.removeFromTop (12);

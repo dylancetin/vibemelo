@@ -7,7 +7,8 @@
 // imports an audio file.
 // Test hooks (scripts/linux/shot.sh): VIBEMELO_OPEN=<file> opens that file at startup; VIBEMELO_WINDOW_SIZE=WxH
 // puts the window at 0,0 with exactly that size. Options --ui-scale=<factor> (global UI scale, to check high-DPI
-// rendering) and --host-ui (lay the editor out as it appears inside a plugin host, with the transfer button).
+// rendering), --host-ui (lay the editor out as it appears inside a plugin host, with the transfer button) and
+// --host-mono (with --host-ui: as a one-channel instance).
 #include "Plugin/PluginProcessor.h"
 #include "UI/PluginEditor.h"
 #include "UI/Shell/ShellActions.h"
@@ -121,6 +122,10 @@ public:
                 vm::ui::standaloneBridge().previewLogicKeys = host.equalsIgnoreCase ("logic");
                 if (host.isNotEmpty() && ! host.equalsIgnoreCase ("logic"))
                     std::cerr << "--host-ui: unknown host \"" << host << "\", known: logic\n";
+            }
+            else if (argument == "--host-mono")
+            {
+                vm::ui::standaloneBridge().previewMonoInstance = true; // with --host-ui: as a one-channel instance
             }
         }
 
