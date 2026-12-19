@@ -937,6 +937,68 @@ VM_TEST ("the AU tells the host about edits with its hidden edit revision parame
     p.removeListener (&spy);
 }
 
+VM_TEST ("the AU's edit revision: a bypass that ends a pass is no edit by itself, the pass merged into the track is (R3-01, R3-03)")
+{
+    auto processor = makeProcessor (juce::AudioProcessor::wrapperType_AudioUnit);
+    auto& p = *processor;
+    auto& engine = p.engine();
+    auto* param = p.stateRevisionParameter();
+    CHECK (param != nullptr);
+    if (param == nullptr) return;
+    WrapperSpy spy;
+    p.addListener (&spy);
+    p.prepareToPlay (rate, blockSize);
+    Host host (p);
+    const auto bypassBlocks = [&] (int n)
+    {
+        juce::AudioBuffer<float> buffer (2, blockSize);
+        juce::MidiBuffer midi;
+        for (int k = 0; k < n; ++k)
+        {
+            buffer.clear();
+            p.processBlockBypassed (buffer, midi);
+        }
+    };
+    const auto play = [&] (std::int64_t start, int blocks, int tag)
+    {
+        for (int k = 0; k < blocks; ++k) host.block (true, start + k * blockSize, tag);
+    };
+
+    // the host plays and bypasses, nothing armed: nothing to tell
+    play (0, 20, 2);
+    bypassBlocks (4);
+    pastThrottle (engine);
+    CHECK (settle (engine));
+    pastThrottle (engine);
+    CHECK (spy.changes == 0);
+    CHECK (engine.document().tracks.empty());
+
+    // a pass the bypass ends: the bypass itself tells the host nothing (it runs on the audio thread) ...
+    engine.setTransferArmed (true);
+    play (44100, 86, 11);
+    CHECK (engine.isRecording());
+    const int told = spy.changes;
+    bypassBlocks (4);
+    CHECK (! engine.isRecording());
+    CHECK (spy.changes == told && ! spy.gestureOpen);
+    // ... the pass merged into the track is an edit: told once, with a new value
+    const float before = param->getValue();
+    CHECK (pumpUntil (engine, [&] { return ! engine.document().tracks.empty(); }, 5000));
+    CHECK (settle (engine));
+    CHECK (engine.document().tracks.size() == 1);
+    CHECK (spy.changes >= told + 1 && param->getValue() != before);
+    CHECK (spy.gestures == spy.changes && ! spy.gestureOpen);
+
+    // bypassing again with the take over: nothing new
+    pastThrottle (engine);
+    const int afterMerge = spy.changes;
+    bypassBlocks (4);
+    pastThrottle (engine);
+    CHECK (spy.changes == afterMerge);
+    CHECK (spy.displayUpdates == 0);
+    p.removeListener (&spy);
+}
+
 VM_TEST ("the VST3 tells the host about edits with setDirty (nonParameterStateChanged), without parameters")
 {
     auto processor = makeProcessor (juce::AudioProcessor::wrapperType_VST3);
