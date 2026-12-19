@@ -78,6 +78,7 @@ NoteEditorPanel::~NoteEditorPanel()
 }
 
 void NoteEditorPanel::focusCanvas() { canvas->grabKeyboardFocus(); }
+juce::Component& NoteEditorPanel::canvasComponent() { return *canvas; }
 juce::Rectangle<int> NoteEditorPanel::canvasBounds() const { return canvas->getBounds(); }
 bool NoteEditorPanel::activeTrackHasNotes() const { const auto* t = ctx.activeTrack(); return t != nullptr && ! t->notes.empty(); }
 
