@@ -290,8 +290,9 @@ int EmptyState::fitTo (int availableHeight)
     readMonoInstance();
     const bool transfer = ! ctx.standalone && ctx.engine.jobs().empty(); // the steps of a transfer
     const int full = ctx.standalone ? 228 : 296;
-    const bool note = transfer && monoInstance && full + monoNoteHeight <= availableHeight;
-    const bool shortCard = transfer && ! note && full > availableHeight;
+    // The mono note matters more than the card's last paragraph (R3-04): in a short editor that goes first.
+    const bool note = transfer && monoInstance && full - compactSaving + monoNoteHeight <= availableHeight;
+    const bool shortCard = transfer && full + (note ? monoNoteHeight : 0) > availableHeight;
     if (note != noteShown || shortCard != compact)
     {
         noteShown = note;

@@ -78,8 +78,8 @@ public:
         (the host may change the layout while the editor is open). */
     std::function<bool()> isMonoInstance;
     /** Lays out the card's content for the height the editor has for it and returns the card's height (at most
-        availableHeight unless even the shortest card is taller). The mono note is shown only if it fits whole;
-        in a short editor the card leaves out its last paragraph. */
+        availableHeight unless even the shortest card is taller). In a short editor the card leaves out its last
+        paragraph, first to make room for the mono note; the note is shown only if it then fits whole. */
     int fitTo (int availableHeight);
     std::function<void()> onVisibilityMayHaveChanged;
     void setFileDragActive (bool active);
