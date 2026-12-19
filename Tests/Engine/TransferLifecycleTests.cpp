@@ -323,32 +323,112 @@ VM_TEST ("transfer: after a gap the take goes on only where continued playback w
     CHECK (settle (engine));
 }
 
-VM_TEST ("transfer: an offline bounce goes on after a gap, a later bounce does not")
+VM_TEST ("transfer: an offline bounce with the transfer armed renders the edits and records nothing (R1b-06)")
 {
     Engine engine (hostedOptions());
     SimHost host (engine);
-    host.offline = true;
     engine.setTransferArmed (true);
-    host.play (0.5, 3);
-    host.silence (1000.0);
-    CHECK (! engine.isTransferArmed());
+    host.play (1.5, 3);
+    host.stopped();
+    CHECK (settle (engine));
+    const auto* t = onlyTrack (engine);
+    CHECK (t != nullptr && ! t->notes.empty());
+    if (t == nullptr || t->notes.empty()) return;
+    const auto id = t->id;
+    const auto audioBefore = t->audio;
+    const auto noteId = t->notes.front().id;
+    const auto noteStart = t->notes.front().start, noteEnd = t->notes.front().end;
+    const auto notesBefore = t->notes.size();
+    engine.session().perform ("Pitch", [&] (Document& d) { d.findTrack (id)->findNote (noteId)->pitchShift = 2.0f; return RenderRanges(); });
+    CHECK (settle (engine));
 
-    // offline the host runs at any speed: forward is enough
-    host.pos += (std::int64_t) std::llround (3.0 * rate);
-    bool all = true;
-    host.play (0.5, 4, &all);
-    CHECK (all && engine.isTransferArmed());
-
-    // the bounce ends without a stopped block; much later another bounce of a later range starts
-    host.silence (1000.0);
-    CHECK (! engine.isTransferArmed());
-    host.silence (15000.0);
-    host.pos += (std::int64_t) std::llround (5.0 * rate);
+    // The user arms the transfer (or left it armed) and bounces offline over the transferred range.
+    engine.setTransferArmed (true);
+    const auto noticesBefore = engine.armedOfflineBounceBlocks();
+    host.offline = true;
+    host.pos = 0;
     bool any = false;
-    host.play (0.5, 5, nullptr, &any);
+    const auto from = (std::int64_t) std::llround ((noteStart + 0.05) * rate);
+    double worst = 0.0, editedEnergy = 0.0;
+    int compared = 0;
+    for (int k = 0; host.pos < (std::int64_t) std::llround (1.4 * rate); ++k)
+    {
+        const auto at = host.pos;
+        const auto out = host.block (true, 3);
+        any = any || engine.isRecording();
+        if (k % 8 == 0) engine.update();
+        if (at >= from && double (at + blockSize) / rate < noteEnd - 0.05)
+        {
+            std::vector<std::vector<float>> rendered;
+            engine.readRenderedAudio (id, at, blockSize, rendered);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                worst = std::max (worst, double (std::abs (out[std::size_t (i)] - rendered[0][std::size_t (i)])));
+                const double dry = signalAt (3, at + i);
+                editedEnergy += (out[std::size_t (i)] - dry) * (out[std::size_t (i)] - dry);
+            }
+            ++compared;
+        }
+    }
+    host.stopped();
+    engine.update();
+    // the bounce is the edited audio, not the dry input
+    CHECK (! any);
+    CHECK (compared > 3 && worst < 1.0e-5);
+    CHECK (editedEnergy > 1.0);
+    // nothing was recorded: no new pass, the edit and the undo history are untouched, and the transfer is still
+    // armed for the next realtime playback (the user armed it)
+    CHECK (settle (engine));
+    CHECK (! engine.isAnalysing());
+    CHECK (engine.session().undoName() == "Pitch");
+    CHECK (engine.document().findTrack (id)->audio == audioBefore);
+    CHECK (engine.document().findTrack (id)->notes.size() == notesBefore);
+    CHECK (engine.document().findTrack (id)->findNote (noteId) != nullptr
+           && engine.document().findTrack (id)->findNote (noteId)->pitchShift == 2.0f);
+    CHECK (engine.isTransferArmed());
+    // the UI is told, so it can say why nothing was recorded
+    CHECK (engine.armedOfflineBounceBlocks() > noticesBefore);
+
+    // realtime playback still records while armed (and is not counted)
+    const auto noticesAfter = engine.armedOfflineBounceBlocks();
+    host.offline = false;
+    host.pos = 0;
+    bool all = true;
+    host.play (0.5, 3, &all);
+    CHECK (all);
+    CHECK (engine.armedOfflineBounceBlocks() == noticesAfter);
+    host.stopped();
+    CHECK (! engine.isTransferArmed());
+    CHECK (settle (engine));
+    CHECK (engine.session().undoName() == "Transfer");
+}
+
+VM_TEST ("transfer: a take ended by the watchdog does not go on in an offline bounce (R1b-06)")
+{
+    Engine engine (hostedOptions());
+    SimHost host (engine);
+    engine.setTransferArmed (true);
+    host.play (1.0, 3);
+    host.silence (1000.0);
+    CHECK (! engine.isTransferArmed());
+
+    // an offline bounce right where the take ended (the host is fast offline: forward is all it could check)
+    host.offline = true;
+    bool any = false;
+    const auto notices = engine.armedOfflineBounceBlocks();
+    host.play (0.5, 4, nullptr, &any);
+    CHECK (! any && ! engine.isTransferArmed());
+    CHECK (engine.armedOfflineBounceBlocks() == notices); // not armed: nothing to explain
+    host.silence (1000.0);
+
+    // and the take is not resumed by a realtime playback after the bounce either
+    host.offline = false;
+    host.play (0.5, 4, nullptr, &any);
     CHECK (! any && ! engine.isTransferArmed());
     host.stopped();
     CHECK (settle (engine));
+    const auto* t = onlyTrack (engine);
+    CHECK (t != nullptr && t->audio != nullptr && std::int64_t (t->audio->numFrames()) == (std::int64_t) (int (1.0 * rate / blockSize) * blockSize));
 }
 
 VM_TEST ("local play in a plugin needs a host that processes, and says so otherwise (R1-03)")

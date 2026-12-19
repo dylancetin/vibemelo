@@ -12,6 +12,19 @@ vm::Engine::Options engineOptions (juce::AudioProcessor::WrapperType wrapper)
     options.autoUpdate = juce::MessageManager::getInstanceWithoutCreating() != nullptr;
     return options;
 }
+
+/** What to tell the host when the project changed (R1b-05): "the state changed, not a parameter". VST3 turns this
+    into IComponentHandler2::setDirty. JUCE 8's AU wrapper ignores that flag on its own and only posts
+    kAudioUnitProperty_ClassInfo (which makes Logic mark its project as modified) together with another flag; of
+    those, parameterInfoChanged has no side effect here (VibeMelo has no parameters, so the host re-reads an empty
+    list), while latencyChanged would make the host recompute delay compensation and programChanged would replace
+    the host's preset name. */
+juce::AudioProcessorListener::ChangeDetails stateChangedDetails (juce::AudioProcessor::WrapperType wrapper)
+{
+    auto details = juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true);
+    if (wrapper == juce::AudioProcessor::wrapperType_AudioUnit) details = details.withParameterInfoChanged (true);
+    return details;
+}
 } // namespace
 
 VibeMeloProcessor::VibeMeloProcessor()
@@ -19,6 +32,9 @@ VibeMeloProcessor::VibeMeloProcessor()
                                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       theEngine (engineOptions (wrapperType))
 {
+    // the standalone keeps its project in files (see the class comment): there is no host to tell
+    if (wrapperType != wrapperType_Standalone)
+        theEngine.setHostStateChangedCallback ([this] { updateHostDisplay (stateChangedDetails (wrapperType)); });
 }
 
 VibeMeloProcessor::~VibeMeloProcessor() = default;

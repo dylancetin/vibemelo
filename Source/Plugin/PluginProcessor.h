@@ -14,6 +14,8 @@
     as a .vibemelo file), so a host session reopens with all edits. The standalone does not use the plugin
     state (it would put whole projects into the app's settings file); it works with project files through
     vm::Engine::saveProject / loadProject.
+    In a host, every change of the project is reported with updateHostDisplay (debounced by the engine, see
+    vm::Engine::setHostStateChangedCallback), so the host knows its project has unsaved changes.
 */
 class VibeMeloProcessor : public juce::AudioProcessor
 {

@@ -220,9 +220,15 @@ public:
           - release() is called (like the watchdog: hosts also re-prepare during playback, so if the next block
             is where that playback has got to, the take goes on), or
           - a project is loaded (loadState, loadProject, newProject).
-        Loading a project also drops passes that were recorded before it and not yet merged. Any thread. */
+        Loading a project also drops passes that were recorded before it and not yet merged.
+        Only realtime playback records (R1b-06): an offline bounce or freeze (process()'s nonRealtime) plays the
+        edits as if the transfer were disarmed, records nothing and leaves the transfer armed (see
+        armedOfflineBounceBlocks()). Any thread. */
     void setTransferArmed (bool);
     bool isTransferArmed() const noexcept { return transferArmed.load(); }
+    /** Counts the blocks of offline bounces that ran with the transfer armed (and so recorded nothing): while it
+        goes up, and for a while after, the UI tells the user to transfer in realtime instead. Any thread. */
+    std::uint32_t armedOfflineBounceBlocks() const noexcept { return armedBounceBlocks.load(); }
     /** True while input is being recorded. Any thread. */
     bool isRecording() const noexcept { return recordingNow.load(); }
     /** True if process() is being driven by a host transport (plugin), false for the standalone. Any thread. */
@@ -285,17 +291,27 @@ public:
             recorded); while the host is stopped, the own transport may play the same way; otherwise the input
             passes through.
         nonRealtime: the caller is an offline bounce; process() then waits for pending renders of the range
-        it is about to play (the only case in which it blocks).
+        it is about to play (the only case in which it blocks), and an armed transfer does not record.
     */
     void process (juce::AudioBuffer<float>& buffer, const HostTransport* host, bool nonRealtime = false);
 
     // ---- project (message thread unless noted) -----------------------------------------------------------
 
     /** The whole project as one blob (see ProjectFile.h). Any thread: off the message thread it uses the copy
-        of the state that update() last published. */
+        of the state published at the last document change (during a gesture, at most 250 ms old). A state
+        given to loadState() that the message thread has not applied yet is what is saved, on any thread. */
     void saveState (juce::MemoryBlock& dest);
-    /** Replaces the project by a saved one. Off the message thread the load is deferred to the message thread. */
+    /** Replaces the project by a saved one. Off the message thread the load is deferred to the message thread
+        (saveState() returns the loaded state at once). Loading never counts as a change for the host (see
+        setHostStateChangedCallback). */
     juce::Result loadState (const void* data, std::size_t size);
+
+    /** Plugin: called (message thread, from update()) when the state the host would save has changed, so the
+        host can mark its project as modified and autosave it (R1b-05). Debounced: not during a drag (unless it
+        rests for a second, in case its mouse-up never comes), at most about once a second while changes keep
+        coming, and never for a loaded project (loadState, loadProject, newProject) or for the host tempo that
+        the engine follows. Asking for the state (saveState) never triggers it. Message thread. */
+    void setHostStateChangedCallback (std::function<void()> fn) { hostStateChanged = std::move (fn); }
 
     /** Saves to a .vibemelo file and makes it the project file; clears the dirty flag. */
     juce::Result saveProject (const juce::File&);
@@ -344,12 +360,15 @@ private:
     void collectRecordedPasses();
     void submitPass (PassAssembly&);
     void followHostTempo();
+    void notifyHostStateChanged (double nowMs);
+    void publishState();
     void checkHostWatchdog();
     double hostTimeoutMs() const noexcept;
     double now() const noexcept { return clock != nullptr ? clock() : juce::Time::getMillisecondCounterHiRes(); }
     void endTake (bool hostMayStillPlay);
     void takeRecorderBlocking() noexcept;
     void applyProject (ProjectData);
+    void applyLoadedProject (ProjectData); // applyProject() once pendingLoad has been dealt with
     void applySampleRate();
     void notifyTransport();
     void processChunk (float* out0, float* out1, int n, const HostTransport* host, std::int64_t hostPos, const MixSnapshot* snap,
@@ -377,6 +396,11 @@ private:
     std::uint64_t discardPassesUpTo = 0; // passes with these ids were recorded before a project load
     TransferNotice transferNotice;
     double lastGesturePublish = 0.0;
+    // host "state changed" notifications (see setHostStateChangedCallback)
+    std::function<void()> hostStateChanged;
+    std::uint64_t stateRevision = 0, notifiedRevision = 0; // counts document changes the host should hear of
+    double lastStateChangeMs = 0.0, lastHostNotifyMs = -1.0e300;
+    bool followingHostTempo = false; // a change that only follows the host is not news for it
     std::uint64_t auditionSerial = 0;
     std::vector<std::pair<const void*, std::int64_t>> referenceKey; // see MixSnapshot::referenceSerial
     std::uint64_t referenceSerial = 0;
@@ -405,6 +429,7 @@ private:
     std::mutex publishedMutex;
     std::shared_ptr<const ProjectData> published;
     bool publishedStale = true;
+    std::shared_ptr<ProjectData> pendingLoad; // given to loadState off the message thread, not applied yet
 
     // export
     std::thread exportThread;
@@ -427,6 +452,7 @@ private:
     std::atomic<double> hostBpm { 0.0 };
     std::atomic<std::uint64_t> armSerial { 0 };    // counts setTransferArmed calls
     std::atomic<std::uint32_t> playRefusals { 0 };
+    std::atomic<std::uint32_t> armedBounceBlocks { 0 };
     std::atomic<double> lastProcessMs { -1.0e300 }; // clock() when process() last returned
     std::atomic<std::uint64_t> processCalls { 0 };  // counts process() calls (at their start)
     std::atomic<bool> takeActive { false };         // take.active, readable without owning the recorder
@@ -453,7 +479,6 @@ private:
         std::uint64_t resumeSerial = 0;
         std::int64_t lastEnd = 0;     // timeline sample after the last recorded block
         double lastWallMs = 0.0;      // clock() when it was recorded
-        bool lastNonRealtime = false;
     } take;
 
     // audio thread only

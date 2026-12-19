@@ -14,8 +14,8 @@ namespace
 constexpr std::uint32_t trackColours[] = { 0xff35d0ba, 0xff60a5fa, 0xffa78bfa, 0xfff472b6, 0xfffbbf24, 0xff86efac, 0xfffb923c, 0xff94a3b8 };
 
 constexpr double nan = std::numeric_limits<double>::quiet_NaN();
-// an offline bounce that goes on after this long without calls (wall clock) is a new bounce
-constexpr double offlineResumeSeconds = 10.0;
+// host "state changed" notifications: at most one per this many ms; a drag counts once it rests this long
+constexpr double hostNotifyIntervalMs = 1000.0;
 
 int defaultRenderThreads()
 {
@@ -226,12 +226,32 @@ void Engine::documentChanged (const DocumentChange& change)
     if (change.kind == DocumentChange::Kind::Gesture)
         publishedStale = true; // too frequent to copy each time; update() catches up
     else
+        publishState();
+    // the host is told in update(); a loaded project is what the host already has, a followed host tempo is the host's
+    if (change.kind != DocumentChange::Kind::Reset && ! followingHostTempo)
     {
-        auto data = std::make_shared<const ProjectData> (projectData());
-        const std::lock_guard<std::mutex> lock (publishedMutex);
-        published = std::move (data);
-        publishedStale = false;
+        ++stateRevision;
+        lastStateChangeMs = now();
     }
+}
+
+void Engine::publishState()
+{
+    auto data = std::make_shared<const ProjectData> (projectData());
+    publishedStale = false;
+    const std::lock_guard<std::mutex> lock (publishedMutex);
+    if (pendingLoad == nullptr) published = std::move (data); // otherwise the state to be loaded stays published
+}
+
+void Engine::notifyHostStateChanged (double nowMs)
+{
+    if (stateRevision == notifiedRevision) return;
+    // not at every mouse move of a drag, but once it rests (its mouse-up may never come, R1-17)
+    if (theSession.isGestureActive() && nowMs - lastStateChangeMs < hostNotifyIntervalMs) return;
+    if (nowMs - lastHostNotifyMs < hostNotifyIntervalMs) return;
+    notifiedRevision = stateRevision;
+    lastHostNotifyMs = nowMs;
+    if (hostStateChanged) hostStateChanged();
 }
 
 void Engine::rebuildSnapshot()
@@ -888,6 +908,7 @@ void Engine::followHostTempo()
                             && (tempo.signatures.size() != 1 || tempo.signatures.front().numerator != num
                                 || tempo.signatures.front().denominator != den);
     if (! bpmDiffers && ! sigDiffers) return;
+    const juce::ScopedValueSetter<bool> following (followingHostTempo, true);
     theSession.amend ([&] (ProjectState& s)
     {
         if (bpmDiffers) s.doc.tempo.tempos = { TempoEvent { 0.0, bpm } };
@@ -949,11 +970,9 @@ void Engine::update()
     if (publishedStale && (! theSession.isGestureActive() || nowMs - lastGesturePublish >= 250.0))
     {
         if (theSession.isGestureActive()) lastGesturePublish = nowMs;
-        auto data = std::make_shared<const ProjectData> (projectData());
-        const std::lock_guard<std::mutex> lock (publishedMutex);
-        published = std::move (data);
-        publishedStale = false;
+        publishState();
     }
+    notifyHostStateChanged (nowMs); // after publishing: the host may ask for the state at once, from any thread
 }
 
 // ---- host watchdog -----------------------------------------------------------------------------------
@@ -1462,27 +1481,31 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     if (! std::isnan (locateTo) && ! hostPlaying) playPos = std::max<std::int64_t> (0, (std::int64_t) std::llround (locateTo * sr));
 
     // ---- transfer recording ----
-    bool armed = transferArmed.load (std::memory_order_relaxed);
+    // Only realtime playback records (R1b-06): an offline bounce or freeze renders the edits, as if disarmed,
+    // and leaves the transfer and the document alone. (A bounce over material would otherwise be recorded over
+    // it: the exported file would be the dry input and the edits there would be gone.)
+    bool armed = transferArmed.load (std::memory_order_relaxed) && ! nonRealtime;
+    // ... but the user may have armed it to transfer with a bounce: counted, so the UI can say why nothing was recorded
+    if (hostPlaying && nonRealtime && transferArmed.load (std::memory_order_relaxed))
+        armedBounceBlocks.fetch_add (1, std::memory_order_relaxed);
     if (ownsRecorder)
     {
-        if (hostPlaying)
+        if (hostPlaying && nonRealtime)
+        {
+            recorder.endPass();
+            take.resumable = false; // a bounce is not the playback that a take ended by the watchdog belonged to
+        }
+        else if (hostPlaying)
         {
             if (! armed && take.resumable)
             {
                 // The watchdog ended the take while the host was silent. If this block is where playback that
                 // went on all along would be now, the host never stopped (it skipped this track for a while,
                 // e.g. between two regions): the take goes on. Anything else is a new playback.
-                bool continues = playPos >= take.lastEnd;
                 const double elapsed = std::max (0.0, nowMs - take.lastWallMs) * 0.001;
-                if (nonRealtime && take.lastNonRealtime)
-                    // an offline bounce runs at any speed: going forward is most of what can be checked, but
-                    // a later bounce (seconds later, with no stopped block between) is a new one
-                    continues = continues && elapsed <= offlineResumeSeconds;
-                else
-                {
-                    const double predicted = double (take.lastEnd) + elapsed * sr;
-                    continues = continues && std::abs (double (playPos) - predicted) <= (0.5 + 0.02 * elapsed) * sr;
-                }
+                const double predicted = double (take.lastEnd) + elapsed * sr;
+                const bool continues = playPos >= take.lastEnd
+                                       && std::abs (double (playPos) - predicted) <= (0.5 + 0.02 * elapsed) * sr;
                 take.resumable = false;
                 if (continues && armSerial.load() == take.resumeSerial)
                 {
@@ -1499,7 +1522,6 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
                 take.serial = armSerial.load();
                 take.lastEnd = playPos + n;
                 take.lastWallMs = nowMs;
-                take.lastNonRealtime = nonRealtime;
             }
             else
                 recorder.endPass();
@@ -1712,15 +1734,17 @@ ProjectData Engine::projectData() const
 
 void Engine::saveState (juce::MemoryBlock& dest)
 {
-    if (isMessageThreadOrNone())
-    {
-        writeProject (projectData(), dest, &blobCache);
-        return;
-    }
+    const bool messageThread = isMessageThreadOrNone();
     std::shared_ptr<const ProjectData> data;
     {
         const std::lock_guard<std::mutex> lock (publishedMutex);
-        data = published;
+        // a load that has not been applied yet is the state now: the host must get back what it gave
+        data = pendingLoad != nullptr ? pendingLoad : (messageThread ? nullptr : published);
+    }
+    if (data == nullptr && messageThread)
+    {
+        writeProject (projectData(), dest, &blobCache);
+        return;
     }
     if (data != nullptr) writeProject (*data, dest, &blobCache);
 }
@@ -1731,16 +1755,43 @@ juce::Result Engine::loadState (const void* data, std::size_t size)
     const auto result = readProject (data, size, *project);
     if (result.failed()) return result;
     if (isMessageThreadOrNone())
+    {
         applyProject (std::move (*project));
-    else
-        juce::MessageManager::callAsync ([this, project, stillAlive = alive]
+        return result;
+    }
+    // Deferred to the message thread. Until then (and from then on) saveState() returns this state, so a host that
+    // asks for the state right after restoring it (e.g. when it re-creates the plugin after a sample rate change)
+    // never gets the state from before the load (R1b-02).
+    {
+        const std::lock_guard<std::mutex> lock (publishedMutex);
+        pendingLoad = project;
+        published = project;
+    }
+    juce::MessageManager::callAsync ([this, project, stillAlive = alive]
+    {
+        if (! stillAlive->load()) return;
         {
-            if (stillAlive->load()) applyProject (std::move (*project));
-        });
+            // Checked and cleared in one step: a load given after this point sets pendingLoad again, and its own
+            // callback (queued after this one) applies it, so the last state the host gave is the one that stays.
+            const std::lock_guard<std::mutex> lock (publishedMutex);
+            if (pendingLoad != project) return; // a later load (or a load on the message thread) replaced it
+            pendingLoad.reset();
+        }
+        applyLoadedProject (*project); // a copy: `published` still points to it until the load publishes its own
+    });
     return result;
 }
 
 void Engine::applyProject (ProjectData project)
+{
+    {
+        const std::lock_guard<std::mutex> lock (publishedMutex);
+        pendingLoad.reset(); // this load is the latest: a deferred one that has not run yet is out of date
+    }
+    applyLoadedProject (std::move (project));
+}
+
+void Engine::applyLoadedProject (ProjectData project)
 {
     cancelAllJobs();
     analysisCancelled.clear();
@@ -1762,9 +1813,13 @@ void Engine::applyProject (ProjectData project)
     cycleStart.store (project.settings.cycleStart);
     cycleEnd.store (project.settings.cycleEnd);
     theSession.setSnap (project.settings.snap);
-    theSession.uiState() = project.settings.uiState.isValid() ? project.settings.uiState : juce::ValueTree ("UI");
+    // a private copy: ValueTrees share their data, and `project` may be the state published for saveState() on
+    // the host's thread (a deferred load), which must not change under it while the UI edits its own tree
+    theSession.uiState() = project.settings.uiState.isValid() ? project.settings.uiState.createCopy() : juce::ValueTree ("UI");
     locate (project.settings.position);
     theSession.reset (std::move (project.state), project.settings.activeTrack, std::move (project.settings.selection));
+    // the host gave us this state (or it was opened from a file): not a change to report to the host
+    notifiedRevision = stateRevision;
     // a mismatch found for the old project (not polled yet, or judged against its snapshot until now) is not the
     // new project's
     mismatchPolled = mismatchSerial.load();
