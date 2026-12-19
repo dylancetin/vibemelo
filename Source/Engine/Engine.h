@@ -273,7 +273,9 @@ public:
         region's edges) while the host plays sound, the host's sound is heard, also with the check off: a moved
         region played anyway meets the edits without a gap of silence (R2-02). Where the edits stop while the
         host's sound clearly goes on (above -60 dBFS), the crossfade ends where they stop, without a dip (R4-02;
-        it is shorter than 5 ms where the edits stop less than 5 ms into a block, a near switch at a block's start).
+        where that is found less than 5 ms before they stop, it begins there at the usual slope and ends just after
+        them). It begins before the block where they stop only where the edits carry the sound there (at least half
+        as loud as the transferred audio): a muted, deleted or turned-down last note is not played dry.
         A playback start in the host's digital silence (also the host's first call after it skipped the track:
         Logic calls a track only from about half a second before its regions, so "Play Edits Anyway" plays the
         edits of a moved region's old place only from there) fades the edits in over 20 ms (R4-01).

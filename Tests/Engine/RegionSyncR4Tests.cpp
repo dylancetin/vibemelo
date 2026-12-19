@@ -77,7 +77,10 @@ struct LogicHost
     float input (std::int64_t p) const
     {
         const auto q = p - at (regionAt);
-        return q >= 0 && q < (std::int64_t) source.size() && (cutAt < 0 || q < cutAt) ? source[std::size_t (q)] : 0.0f;
+        if (q < 0 || q >= (std::int64_t) source.size() || (cutAt >= 0 && q >= cutAt)) return 0.0f;
+        // a linear fade-out over the last `fade` samples before the cut
+        const float g = cutAt >= 0 && fade > 0 && q >= cutAt - fade ? float (cutAt - q) / float (fade) : 1.0f;
+        return source[std::size_t (q)] * g;
     }
 
     Engine& engine;
@@ -85,6 +88,7 @@ struct LogicHost
     std::vector<float> source = sines();
     double regionAt = 0.0;
     std::int64_t cutAt = -1; // >= 0: the region ends here (samples into it)
+    std::int64_t fade = 0;   // > 0: ... with a linear fade-out over this many samples before it
     bool callsEverywhere = false; // a host that calls the plugin throughout the playback
     int jitter = 0; // added to the position the host reports at every other block
 };
@@ -259,6 +263,85 @@ VM_TEST ("region sync R4: where the edits end under the host's sound, the host's
                 CHECK (dip > 0.5);
                 CHECK (step <= 1.1 * steady);
                 CHECK (worstOver (out, from, last + at (0.01), at (6.95), [&] (std::int64_t p) { return host.input (p); }) == 0.0);
+            }
+        blockSize = 512;
+    }
+}
+
+VM_TEST ("region sync R4: where the transfer ended in a fade-out under the host's sound, the hand-over has no click at any block alignment (R4-02)")
+{
+    // As above, but the transferred region faded out over its last 20 ms: the hand-over is found inside the block
+    // where the edits stop (not ahead of it). Where that is only a few samples into a block, the crossfade must still
+    // have its usual slope (not one squeezed into those samples). A natural fade dips by itself: only the step counts.
+    for (const bool check : { false, true })
+    {
+        Engine engine (options());
+        LogicHost host (engine, 1);
+        host.cutAt = at (4.5);
+        host.fade = at (0.02);
+        CHECK (transferAndEdit (engine, host, 2.0));
+        if (engine.document().tracks.empty()) return;
+        const auto edits = rendered (engine, 0, at (8.0));
+        host.cutAt = -1;
+        host.fade = 0;
+        engine.setHostMatchCheck (check);
+        host.play (0, at (8.0));
+        auto last = at (6.6);
+        while (last > at (6.0) && std::abs (edits[std::size_t (last)]) <= 1.0e-5f) --last;
+        std::vector<float> in (std::size_t (at (8.0)));
+        for (std::int64_t p = 0; p < at (8.0); ++p) in[std::size_t (p)] = host.input (p);
+        const double steady = std::max (maxStep (in, 0, at (6.6), at (6.7)), maxStep (edits, 0, at (6.3), at (6.4)));
+        for (const int bs : { 32, 128, 512, 4096 })
+            for (const int off : { 0, 1, 2, 4, 8, 12, 16, 64, 200 })
+            {
+                blockSize = bs;
+                const auto first = at (1.4), from = first + ((last + 1 - off - first) % bs + bs) % bs;
+                const auto out = host.play (from, at (8.0), true);
+                const auto step = maxStep (out, from, last - at (0.02), last + at (0.02));
+                std::printf ("    fade, check %s, block %4d, the edits end %3d samples into a block: step %.2f x steady\n",
+                             check ? "on " : "off", bs, int ((last + 1 - from) % bs), step / steady);
+                CHECK (step <= 1.1 * steady);
+            }
+        blockSize = 512;
+    }
+}
+
+VM_TEST ("region sync R4: a muted or turned-down last note before an in-place hard region cut is not played dry")
+{
+    // The region ends with a hard cut in its last note (6.5 s), played in place; the user muted that note (then
+    // turned it down by 12 dB). The host's dry note is loud up to the cut: no crossfade to it may begin before.
+    for (const bool muted : { true, false })
+    {
+        Engine engine (options());
+        LogicHost host (engine, 1);
+        host.cutAt = at (4.5);
+        CHECK (transferAndEdit (engine, host, 2.0));
+        if (engine.document().tracks.empty()) return;
+        const auto id = engine.document().tracks.front().id;
+        engine.session().perform ("Note", [&] (Document& d)
+        {
+            auto& note = d.findTrack (id)->notes[4];
+            if (muted) note.muted = true;
+            else note.gainDb = -12.0f;
+            return RenderRanges();
+        });
+        CHECK (settle (engine));
+        const auto q = at (6.5);
+        double dryPeak = 0.0;
+        for (auto p = q - at (0.015); p < q; ++p) dryPeak = std::max (dryPeak, double (std::abs (host.input (p))));
+        CHECK (dryPeak > 0.1);
+        for (const int bs : { 32, 512, 4096 })
+            for (const int off : { 0, 64, 300 })
+            {
+                blockSize = bs;
+                const auto first = at (1.4), from = first + ((q - off - first) % bs + bs) % bs;
+                const auto out = host.play (from, at (8.0), true);
+                double peak = 0.0;
+                for (auto p = q - at (0.015); p < q; ++p) peak = std::max (peak, double (std::abs (out[std::size_t (p - from)])));
+                std::printf ("    %s, block %4d, the cut %3d samples into a block: peak over the last 15 ms %.4f (dry %.3f)\n",
+                             muted ? "muted" : "-12 dB", bs, int ((q - from) % bs), peak, dryPeak);
+                if (muted) CHECK (peak < 1.0e-4);
+                else CHECK (peak < 0.5 * dryPeak);
             }
         blockSize = 512;
     }

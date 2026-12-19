@@ -1735,10 +1735,13 @@ void Engine::handOverInSilence (const MixSnapshot& snap, const float* in0, const
         h.quietAt = quietAt;
         h.rampEnd = quietAt - inset;
         h.rampLength = ramp;
-        if (h.rampEnd - h.rampLength < pos) // (the samples before were played without it: from here on)
+        if (h.rampEnd - h.rampLength < pos)
         {
-            h.rampEnd = std::min (quietAt, pos + ramp);
-            h.rampLength = h.rampEnd - pos;
+            // The samples before were played without it: from here on, at the usual slope. Where that no longer
+            // fits before the edits stop, it simply goes on past quietAt (cover is 0 there, handing, and falls at
+            // the same slope: no kink, no step where the edits stop just inside a block).
+            h.rampEnd = pos + ramp;
+            h.rampLength = ramp;
         }
         if (h.rampLength > 0) applyRamp();
     };
@@ -1866,6 +1869,24 @@ void Engine::handOverInSilence (const MixSnapshot& snap, const float* in0, const
             }
             return last > handoverLoud && last >= 0.5f * earlier;
         };
+        // Do the edits carry the sound that ends at q? Over the ramp's window, before the renderer's fade-out, they
+        // must be at least half as loud as the transferred audio. Where the user muted, deleted or turned down the
+        // last note, the host's (dry) sound there is what was taken away: no crossfade to it.
+        const auto editsCarry = [&] (std::int64_t q)
+        {
+            const auto a = std::max (pos, q - within), b = q - inset;
+            if (b <= a) return false; // (nothing known before it: the hand-over is found in the block instead)
+            float maxEdits = 0.0f, maxReference = 0.0f;
+            for (auto p = a; p < b; ++p)
+            {
+                const bool ahead = p >= end;
+                const auto k = std::size_t (ahead ? p - end : p - pos);
+                const float l = ahead ? aheadLeft[k] : mixLeft[k], r = ahead ? aheadRight[k] : mixRight[k];
+                maxEdits = std::max ({ maxEdits, std::abs (l), std::abs (r) });
+                maxReference = std::max (maxReference, std::abs (ahead ? aheadReference[k] : reference[k]));
+            }
+            return maxEdits >= 0.5f * maxReference;
+        };
         bool anyQuiet = false;
         bool before = false; // (quiet at the end of this block: no)
         for (int j = 0; j < within; ++j)
@@ -1879,7 +1900,7 @@ void Engine::handOverInSilence (const MixSnapshot& snap, const float* in0, const
             for (int k = j + 1; k < j + run && stays; ++k) stays = quietAhead (k);
             if (stays && checkedAt (end + j))
             {
-                if (cutAt (end + j)) rampTo (end + j);
+                if (cutAt (end + j) && editsCarry (end + j)) rampTo (end + j);
                 return;
             }
         }
