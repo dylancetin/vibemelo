@@ -271,14 +271,19 @@ public:
         region played anyway meets the edits without a gap of silence (R2-02).
         An offline render that goes on from matching audio into digital silence (a bounce's tail after the end
         of its range, where the host cut the region) passes the input through there but reports nothing and
-        keeps no verdict.
+        keeps no verdict, also where that tail runs on past other transferred regions' places.
+        A start at a place where the transferred audio started after digital silence is that region in place and
+        is not compared (copies of a region elsewhere in the transfer are not taken for a move).
         Limits: there is no check in a session at another sample rate than the transfer; overlapping transferred
         tracks are compared as their sum; the first 20-40 ms of a moved region play the old edits (and 60 ms
         play unedited where it matches again, e.g. at each edge between moved and unmoved parts of a comped take).
         Processing before the plugin that shifts the phase a lot below 1.5 kHz (an all-pass, a chorus) can still
         be judged as other audio. A region cut short in the host is reported only on realtime playback; a moved
         region is found by its content only if playback reaches its start, and only without noise before the
-        plugin (its start must follow digital silence). Any thread. */
+        plugin (its start must follow digital silence) and only if it is among the first 64 transferred starts.
+        A playback that starts inside a moved region does not find it there (it needs 10 ms of digital silence
+        before the start). A long, strongly curved fade-out added after the transfer may be reported once where
+        its gain falls below -50 dB. Any thread. */
     struct HostMismatch
     {
         std::uint32_t serial = 0;     // counts the places where the input was found to differ
@@ -530,6 +535,7 @@ private:
     juce::HeapBlock<float> scratch;
     int scratchSize = 0;
     std::int64_t playPos = 0;
+    bool renderCut = false; // an offline render that goes on without a jump is cut (see checkHostMatch)
     std::int64_t lastHostIdlePos = std::numeric_limits<std::int64_t>::min();
     bool wasActive = false;
     float coverState = 0.0f, masterCurrent = -1.0f;

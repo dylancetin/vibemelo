@@ -87,6 +87,7 @@ constexpr float handoverQuiet = 1.0e-5f;    // |sample| (-100 dBFS): the edits p
 constexpr int handoverRun = 32;             // samples: that long quiet before the host's sound is let through
 // moved region found by its content (see Engine::probeMovedAudio)
 constexpr double probeSilenceSeconds = 0.01; // digital silence before a start
+constexpr double denormalFloor = 1.0e-15;     // low-pass states below this are flushed to zero at each window
 constexpr double probeSeconds = 2.0;         // the longest the host's audio is compared after a start
 constexpr double probeRho = 0.9;             // correlation of the same audio
 constexpr int probeSameWindows = 5;          // windows of the same audio (and none different) before it is found
@@ -1249,11 +1250,10 @@ std::optional<Engine::MismatchPlace> Engine::pendingHostMismatchPlace()
             // the latest is shown (last): a place found again moves to the end, when full the oldest goes
             MismatchPlace place { m.atSeconds, m.heardAtSeconds };
             const auto same = std::find_if (mismatchPending.begin(), mismatchPending.end(), [&] (const MismatchPlace& p) { return near (p.atSeconds); });
+            // (the newer report says what is true now: a place reported as heard elsewhere and then found to differ
+            // in place, e.g. moved back over its old place, is shown as that, with "Play Edits Anyway")
             if (same != mismatchPending.end())
-            {
-                if (place.heardAtSeconds < 0.0) place.heardAtSeconds = same->heardAtSeconds; // where it was heard stays known
                 mismatchPending.erase (same);
-            }
             else if (mismatchPending.size() >= 64)
                 mismatchPending.erase (mismatchPending.begin());
             mismatchPending.push_back (place);
@@ -1297,6 +1297,7 @@ void Engine::prepare (double newRate, int maxBlockSize)
     matchStates = {};
     matchStream = {};
     handover = {};
+    renderCut = false;
     probe = {};
     matchCellSamples = std::max<std::int64_t> (1, std::llround (matchCellSeconds * newRate));
     matchWindow = std::max (256, int (std::lround (matchWindowSeconds * newRate)));
@@ -1473,8 +1474,12 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
     auto& s = matchStream;
     if (s.nextPos != pos || s.serial != m.serial)
     {
+        // An offline render that goes on without a jump stays cut past the end of a coverage range: its silent
+        // tail may run on into the next transferred region's place (R2-04).
+        const bool keepCut = nonRealtime && renderCut && s.serial == m.serial;
         s = MatchStream {};
         s.serial = m.serial;
+        s.cut = renderCut = keepCut;
     }
     s.nextPos = pos + n;
     const double sr = audioRate.load (std::memory_order_relaxed);
@@ -1535,7 +1540,7 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             // range, whose tail the host renders with the region cut there (R2-04). (The window where it is cut,
             // and the low-pass's decay after it, may say "different" once.) The input passes through for the rest
             // of this render, but that is not news (nothing moved), and no verdict is kept for the place.
-            s.cut = true;
+            s.cut = renderCut = true;
             s.matchRun = s.mismatchRun = 0;
         }
         else if (evidence < 0)
@@ -1553,11 +1558,14 @@ bool Engine::checkHostMatch (MatchState& m, const float* in0, const float* in1, 
             s.mismatchRun = 0;
             s.sameSeen = true;
             s.differentSinceSame = 0;
-            s.cut = false;
+            s.cut = renderCut = false;
             if (++s.matchRun >= matchWindows) m.mismatch = false;
         }
         s.sxx = s.syy = s.sxy = s.recorded = 0.0;
         s.count = 0;
+        // decayed low-pass states are flushed to zero (no denormals where the caller does not flush them)
+        for (auto* v : { &s.x1, &s.x2, &s.y1, &s.y2 })
+            if (std::abs (*v) < denormalFloor) *v = 0.0;
     }
     s.mismatch = m.mismatch;
     return m.mismatch || s.cut;
@@ -1621,7 +1629,11 @@ void Engine::probeMovedAudio (const MixSnapshot& snap, const float* in0, const f
             // a start outside the coverage (inside, checkHostMatch judges)
             const auto it = std::partition_point (snap.coverage.begin(), snap.coverage.end(),
                                                   [p] (const std::pair<std::int64_t, std::int64_t>& r) { return r.second <= p; });
-            if (it == snap.coverage.end() || it->first > p)
+            // A start at a transferred start is that region in place (one that begins with more than 50 ms below
+            // -80 dBFS starts outside its coverage): copies of its audio elsewhere in the transfer say nothing.
+            const bool inPlace = std::any_of (snap.onsets.begin(), snap.onsets.end(),
+                                              [&] (const MixSnapshot::Onset& o) { return std::abs (o.at - p) < silence; });
+            if (! inPlace && (it == snap.coverage.end() || it->first > p))
             {
                 pr.active = true;
                 pr.start = p;
@@ -1683,6 +1695,8 @@ void Engine::probeMovedAudio (const MixSnapshot& snap, const float* in0, const f
                     other = std::min (ex, ey) < std::max (ex, ey) * mutedRatio;
             }
             cand.syy = cand.sxy = 0.0;
+            if (std::abs (cand.y1) < denormalFloor) cand.y1 = 0.0;
+            if (std::abs (cand.y2) < denormalFloor) cand.y2 = 0.0;
             if (other)
             {
                 cand = pr.candidates[std::size_t (--pr.live)]; // out of the running
@@ -1693,6 +1707,8 @@ void Engine::probeMovedAudio (const MixSnapshot& snap, const float* in0, const f
         }
         pr.sxx = 0.0;
         pr.count = 0;
+        if (std::abs (pr.x1) < denormalFloor) pr.x1 = 0.0;
+        if (std::abs (pr.x2) < denormalFloor) pr.x2 = 0.0;
         if (found != nullptr)
         {
             // Not news where the place it was transferred at was already found to play other audio (the host
@@ -1733,6 +1749,9 @@ void Engine::processChunk (float* out0, float* out1, int n, const HostTransport*
     const std::int64_t playedTo = playPos; // where the last block played up to (the stop fade continues there)
     // plugin: the edited audio and the input are crossfaded linearly over 5 ms wherever one replaces the other
     const float coverStep = float (1.0 / (0.005 * sr));
+
+    // an offline render that goes on where the last block ended stays cut (see checkHostMatch)
+    if (! (nonRealtime && hostPlaying && hostPos == playedTo)) renderCut = false;
 
     // ---- where are we ----
     if (host != nullptr)

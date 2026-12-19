@@ -728,3 +728,88 @@ VM_TEST ("region sync: loud transferred audio next to a near-silent host is othe
     CHECK (quiet.engine.hostMismatch().serial == beforeQuiet);
     CHECK (worstOver (played[0], 0, at (0.05), at (0.33), [&] (std::int64_t p) { return edited[std::size_t (p)]; }) < 1.0e-6);
 }
+
+namespace
+{
+/** Regions joined: each is a melody (makeAudio with its tag) after `lead` seconds of near-silence (noise below
+    -86 dBFS, the same in each), with `first` seconds of digital silence before the first and `gap` seconds
+    between them. */
+std::shared_ptr<AudioData> joined (const std::vector<int>& tags, double gap, double lead = 0.0, double first = 0.0)
+{
+    auto out = makeAudio (0.0, rate, 1, 2);
+    auto& x = out->channels[0];
+    for (const auto tag : tags)
+    {
+        x.insert (x.end(), std::size_t (at (x.empty() ? first : gap)), 0.0f);
+        std::mt19937 random (5);
+        std::uniform_real_distribution<float> noise (-5.0e-5f, 5.0e-5f); // peaks below -86 dBFS: no material
+        for (auto i = at (lead); i > 0; --i) x.push_back (noise (random));
+        const auto melody = makeAudio (1.5, rate, 1, tag);
+        x.insert (x.end(), melody->channels[0].begin(), melody->channels[0].end());
+    }
+    return out;
+}
+} // namespace
+
+VM_TEST ("region sync: a bounce's silent tail that runs on past the next transferred region reports nothing (R2-04)")
+{
+    // two regions (0-1.5 s and 2.5-4 s, two coverage ranges), a bounce of 0-0.9 s whose tail runs to 4.5 s
+    Take take (joined ({ 2, 3 }, 1.0));
+    CHECK (take.record());
+    if (take.id == 0) return;
+    const auto end = at (0.9);
+    const auto bounced = [&] (std::int64_t p) { return p < end ? take.original (p) : 0.0f; };
+    auto before = take.engine.hostMismatch().serial;
+    const auto out = take.host.play (0, at (4.5), bounced, true);
+    CHECK (take.engine.hostMismatch().serial == before);
+    CHECK (! take.engine.pendingHostMismatch().has_value());
+    CHECK (worstOver (out[0], 0, end + at (0.05), at (4.5), bounced) == 0.0); // the tail: the input (silence)
+
+    // a bounce that starts in the second region's silent place (no render going on from the transfer) is news
+    before = take.engine.hostMismatch().serial;
+    take.host.play (at (2.4), at (3.5), bounced, true);
+    CHECK (take.engine.hostMismatch().serial == before + 1);
+}
+
+VM_TEST ("region sync: identical copies in place that start with near-silence are not taken for moved regions (R2-01)")
+{
+    // the same region twice (0.3 s at -90 dBFS before the melody), 0.2 s and 1 s of digital silence before each
+    Take take (joined ({ 2, 2 }, 1.0, 0.3, 0.2));
+    CHECK (take.record());
+    if (take.id == 0) return;
+    const auto before = take.engine.hostMismatch().serial;
+    take.host.play (0, take.length(), take.shifted (0.0));
+    take.host.play (0, take.length(), take.shifted (0.0));
+    CHECK (take.engine.hostMismatch().serial == before);
+    CHECK (! take.engine.pendingHostMismatch().has_value());
+
+    // a region moved far away (2.2 s to 8.2 s) is still found where it plays, also next to one in place (Logic:
+    // the plugin is called only near regions)
+    Take moved (joined ({ 2, 3 }, 0.5, 0.0, 0.2));
+    CHECK (moved.record());
+    if (moved.id == 0) return;
+    const auto second = at (2.2);
+    const auto far = [&] (std::int64_t p)
+    {
+        if (p < second) return moved.original (p);
+        const auto q = p - at (6.0);
+        return q >= second ? moved.original (q) : 0.0f;
+    };
+    moved.host.play (0, at (2.0), far);
+    moved.host.play (at (7.7), at (10.0), far);
+    const auto found = moved.engine.pendingHostMismatchPlace();
+    CHECK (found.has_value() && std::abs (found->atSeconds - 2.2) < 0.05 && std::abs (found->heardAtSeconds - 8.2) < 0.05);
+}
+
+VM_TEST ("region sync: a place heard elsewhere and then found to differ in place shows the newer report")
+{
+    Take take (leadIn (0.3));
+    CHECK (take.record());
+    if (take.id == 0) return;
+    take.host.play (at (5.8), at (8.5), take.shifted (6.0)); // moved far away: heard at 6.3 s
+    auto pending = take.engine.pendingHostMismatchPlace();
+    CHECK (pending.has_value() && pending->heardAtSeconds > 6.0);
+    take.host.play (0, at (2.5), take.shifted (0.2)); // moved back over its old place: other audio there
+    pending = take.engine.pendingHostMismatchPlace();
+    CHECK (pending.has_value() && std::abs (pending->atSeconds - 0.3) < 1.0 && pending->heardAtSeconds < 0.0);
+}
