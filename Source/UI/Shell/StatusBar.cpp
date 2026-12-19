@@ -164,20 +164,31 @@ HostMismatchNotice::HostMismatchNotice (AppContext& c) : ctx (c), close (Icon::N
 
 void HostMismatchNotice::timerCallback()
 {
-    const auto pending = ctx.engine.pendingHostMismatch();
+    const auto pending = ctx.engine.pendingHostMismatchPlace();
     if (! pending.has_value())
     {
         if (isVisible()) hide(); // (the check was switched off)
         return;
     }
-    const auto tenths = (std::int64_t) std::llround (juce::jmax (0.0, *pending) * 10.0);
-    const auto minutes = tenths / 600;
-    const auto newText = "The host plays other audio at " + juce::String (minutes) + ":"
-                         + juce::String (double (tenths - minutes * 600) / 10.0, 1).paddedLeft ('0', 4)
-                         + " than was transferred (moved region?). It plays unedited there.";
+    const auto time = [] (double seconds)
+    {
+        const auto tenths = (std::int64_t) std::llround (juce::jmax (0.0, seconds) * 10.0);
+        const auto minutes = tenths / 600;
+        return juce::String (minutes) + ":" + juce::String (double (tenths - minutes * 600) / 10.0, 1).paddedLeft ('0', 4);
+    };
+    // A region heard somewhere else: its edits stay where it was transferred, and playing them anyway changes
+    // nothing where it is heard now.
+    const bool heardElsewhere = pending->heardAtSeconds >= 0.0;
+    const auto newText = heardElsewhere
+                             ? "The host plays the audio transferred at " + time (pending->atSeconds) + " at "
+                                   + time (pending->heardAtSeconds) + " (moved or copied region?). It plays unedited there."
+                             : "The host plays other audio at " + time (pending->atSeconds)
+                                   + " than was transferred (moved region?). It plays unedited there.";
     if (newText != text)
     {
         text = newText;
+        playAnyway.setVisible (! heardElsewhere);
+        resized();
         repaint();
     }
     if (! isVisible())
@@ -204,8 +215,11 @@ void HostMismatchNotice::resized()
     auto r = getLocalBounds().reduced (6, 5);
     close.setBounds (r.removeFromRight (r.getHeight()));
     r.removeFromRight (4);
-    playAnyway.setBounds (r.removeFromRight (playAnyway.idealWidth (r.getHeight())));
-    r.removeFromRight (6);
+    if (playAnyway.isVisible())
+    {
+        playAnyway.setBounds (r.removeFromRight (playAnyway.idealWidth (r.getHeight())));
+        r.removeFromRight (6);
+    }
     transferAgain.setBounds (r.removeFromRight (transferAgain.idealWidth (r.getHeight())));
 }
 
