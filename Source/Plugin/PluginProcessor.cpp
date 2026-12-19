@@ -13,18 +13,30 @@ vm::Engine::Options engineOptions (juce::AudioProcessor::WrapperType wrapper)
     return options;
 }
 
-/** What to tell the host when the project changed (R1b-05): "the state changed, not a parameter". VST3 turns this
-    into IComponentHandler2::setDirty. JUCE 8's AU wrapper ignores that flag on its own and only posts
-    kAudioUnitProperty_ClassInfo (which makes Logic mark its project as modified) together with another flag; of
-    those, parameterInfoChanged has no side effect here (VibeMelo has no parameters, so the host re-reads an empty
-    list), while latencyChanged would make the host recompute delay compensation and programChanged would replace
-    the host's preset name. */
-juce::AudioProcessorListener::ChangeDetails stateChangedDetails (juce::AudioProcessor::WrapperType wrapper)
+/** The AU's "edit revision" (see VibeMeloProcessor): a parameter only so that AU hosts hear of plugin-only edits
+    (R3-01, R3-02). Not automatable (kAudioUnitParameterFlag_NonRealTime: no automation lane, no automation
+    written while the user edits during playback). Its value is a counter that wraps; nothing reads it, so a value
+    the host writes (automation playback, a preset, its undo, its controls view) changes nothing. Any thread. */
+class StateRevisionParameter final : public juce::AudioProcessorParameterWithID
 {
-    auto details = juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true);
-    if (wrapper == juce::AudioProcessor::wrapperType_AudioUnit) details = details.withParameterInfoChanged (true);
-    return details;
-}
+public:
+    static constexpr int steps = 1024; // value = count / steps, exact in float
+
+    StateRevisionParameter()
+        : AudioProcessorParameterWithID (juce::ParameterID { "stateRevision", 1 }, "Edit Revision (internal)",
+                                         juce::AudioProcessorParameterWithIDAttributes().withAutomatable (false))
+    {
+    }
+
+    float getValue() const override { return value.load (std::memory_order_relaxed); }
+    void setValue (float v) override { value.store (v, std::memory_order_relaxed); } // stored for the host to read back, never used
+    float getDefaultValue() const override { return 0.0f; }
+    juce::String getText (float v, int) const override { return juce::String (juce::roundToInt (v * float (steps))); }
+    float getValueForText (const juce::String& text) const override { return juce::jlimit (0.0f, 1.0f, text.getFloatValue() / float (steps)); }
+
+private:
+    std::atomic<float> value { 0.0f };
+};
 } // namespace
 
 VibeMeloProcessor::VibeMeloProcessor()
@@ -32,10 +44,40 @@ VibeMeloProcessor::VibeMeloProcessor()
                                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       theEngine (engineOptions (wrapperType))
 {
+    // AU only: VST3 has setDirty for this, and a parameter would show up in every VST3 host's lists for nothing
+    if (wrapperType == wrapperType_AudioUnit)
+    {
+        auto parameter = std::make_unique<StateRevisionParameter>();
+        stateRevision = parameter.get();
+        addParameter (parameter.release());
+    }
     // the standalone keeps its project in files (see the class comment): there is no host to tell
     if (wrapperType != wrapperType_Standalone)
-        theEngine.setHostStateChangedCallback ([this] { updateHostDisplay (stateChangedDetails (wrapperType)); });
+        theEngine.setHostStateChangedCallback ([this] { hostStateChanged(); });
     processorLayoutsChanged();
+}
+
+void VibeMeloProcessor::hostStateChanged()
+{
+    if (stateRevision == nullptr)
+    {
+        // VST3: IComponentHandler2::setDirty. (JUCE 8's AU wrapper would ignore this flag on its own.)
+        updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true));
+        return;
+    }
+    // A new value each time, also if the host wrote the next one into the parameter: a host may skip a "change"
+    // to the value it already has. Bracketed like a user's touch of a control, which every AU host takes as an
+    // edit of the project.
+    const auto current = stateRevision->getValue();
+    float next = 0.0f;
+    do
+    {
+        stateRevisionCount = (stateRevisionCount + 1) % StateRevisionParameter::steps;
+        next = float (stateRevisionCount) / float (StateRevisionParameter::steps);
+    } while (juce::approximatelyEqual (next, current));
+    stateRevision->beginChangeGesture();
+    stateRevision->setValueNotifyingHost (next);
+    stateRevision->endChangeGesture();
 }
 
 VibeMeloProcessor::~VibeMeloProcessor() = default;

@@ -784,3 +784,170 @@ VM_TEST ("the processor knows when the host gives it a mono layout, also when th
     CHECK (! p.setBusesLayout (monoToStereo));
     CHECK (! p.hasMonoOutput());
 }
+
+// ---- telling the host about changes (R1b-05, R3-01, R3-02) ----
+namespace
+{
+/** A processor as the given plugin wrapper creates it. */
+std::unique_ptr<VibeMeloProcessor> makeProcessor (juce::AudioProcessor::WrapperType type)
+{
+    juce::AudioProcessor::setTypeOfNextNewPlugin (type);
+    auto p = std::make_unique<VibeMeloProcessor>();
+    juce::AudioProcessor::setTypeOfNextNewPlugin (juce::AudioProcessor::wrapperType_Undefined);
+    return p;
+}
+
+/** What the plugin wrapper hears from the processor. */
+struct WrapperSpy : juce::AudioProcessorListener
+{
+    void audioProcessorParameterChanged (juce::AudioProcessor*, int, float v) override
+    {
+        ++changes;
+        values.push_back (v);
+        CHECK (gestureOpen || hostWrites); // the processor's own changes: like a touch of a control
+    }
+    void audioProcessorParameterChangeGestureBegin (juce::AudioProcessor*, int) override { CHECK (! gestureOpen); gestureOpen = true; }
+    void audioProcessorParameterChangeGestureEnd (juce::AudioProcessor*, int) override { CHECK (gestureOpen); gestureOpen = false; ++gestures; }
+    void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& d) override
+    {
+        ++displayUpdates;
+        nonParameterState = nonParameterState || d.nonParameterStateChanged;
+        parameterInfo = parameterInfo || d.parameterInfoChanged;
+    }
+    int changes = 0, gestures = 0, displayUpdates = 0;
+    bool gestureOpen = false, nonParameterState = false, parameterInfo = false;
+    std::atomic<bool> hostWrites { false }; // the test plays the host writing the parameter
+    std::vector<float> values;
+};
+
+/** Lets the engine's host notification throttle (about a second, real clock) run out, then updates. */
+void pastThrottle (Engine& engine)
+{
+    std::this_thread::sleep_for (std::chrono::milliseconds (1100));
+    engine.update();
+}
+} // namespace
+
+VM_TEST ("the AU tells the host about edits with its hidden edit revision parameter, not for loads, the host's tempo or host writes (R3-01)")
+{
+    // only the AU has the parameter
+    CHECK (makeProcessor (juce::AudioProcessor::wrapperType_VST3)->getParameters().isEmpty());
+    CHECK (makeProcessor (juce::AudioProcessor::wrapperType_Standalone)->getParameters().isEmpty());
+
+    auto processor = makeProcessor (juce::AudioProcessor::wrapperType_AudioUnit);
+    auto& p = *processor;
+    auto& engine = p.engine();
+    auto* param = p.stateRevisionParameter();
+    CHECK (param != nullptr && p.getParameters().size() == 1 && p.getParameters()[0] == param);
+    if (param == nullptr) return;
+    CHECK (! param->isAutomatable() && ! param->isMetaParameter()); // the AU wrapper flags it NonRealTime
+    CHECK (dynamic_cast<juce::HostedAudioProcessorParameter*> (param) != nullptr
+           && dynamic_cast<juce::HostedAudioProcessorParameter*> (param)->getVersionHint() == 1);
+    CHECK (param->getName (100).contains ("internal"));
+    WrapperSpy spy;
+    p.addListener (&spy);
+    p.prepareToPlay (rate, blockSize);
+
+    // a new track: told at once
+    const auto id = engine.addTrack (makeAudio (2.0, rate, 1, 3), "one");
+    CHECK (settle (engine));
+    CHECK (spy.changes >= 1);
+    CHECK (spy.gestures == spy.changes && ! spy.gestureOpen);
+    CHECK (spy.displayUpdates == 0); // no ClassInfo / ParameterList posts any more
+    const auto* t = engine.document().findTrack (id);
+    CHECK (t != nullptr && t->notes.size() >= 2);
+    if (t == nullptr || t->notes.size() < 2) return;
+    const auto a = t->notes[0].id;
+
+    // nothing new: nothing to tell
+    pastThrottle (engine);
+    int told = spy.changes;
+    pastThrottle (engine);
+    CHECK (spy.changes == told);
+
+    // an edit: a new value
+    const float before = param->getValue();
+    engine.session().perform ("Pitch", [&] (Document& d) { d.findTrack (id)->findNote (a)->pitchShift = 1.0f; return RenderRanges(); });
+    engine.update();
+    CHECK (spy.changes == told + 1);
+    CHECK (param->getValue() != before && spy.values.back() == param->getValue());
+
+    // a drag: nothing while it moves, once when it ends
+    pastThrottle (engine);
+    told = spy.changes;
+    engine.session().beginGesture ("Drag");
+    for (int k = 0; k < 10; ++k)
+    {
+        engine.session().updateGesture ([&] (Document& d) { d.findTrack (id)->findNote (a)->pitchShift = 0.1f * float (k); return RenderRanges(); });
+        engine.update();
+        std::this_thread::sleep_for (std::chrono::milliseconds (20));
+    }
+    CHECK (spy.changes == told);
+    engine.session().endGesture();
+    engine.update();
+    CHECK (spy.changes == told + 1);
+
+    // loading a state is not news for the host
+    juce::MemoryBlock state;
+    p.getStateInformation (state);
+    pastThrottle (engine);
+    told = spy.changes;
+    p.setStateInformation (state.getData(), int (state.getSize()));
+    CHECK (settle (engine));
+    pastThrottle (engine);
+    CHECK (spy.changes == told);
+
+    // nor is the host's tempo that the engine follows
+    {
+        Host host (p);
+        host.block (false, 0, 1);
+        engine.update();
+        CHECK_NEAR (engine.document().tempo.tempos.front().bpm, 97.0, 1e-12);
+        pastThrottle (engine);
+        CHECK (spy.changes == told);
+    }
+
+    // the host writing the parameter (automation, a preset, its undo, its controls view; from any thread) changes
+    // nothing: not the project, not its undo history, and it is no edit to tell the host of
+    const auto document = engine.document();
+    const auto undoName = engine.session().undoName();
+    const bool dirty = engine.isDirty();
+    juce::MemoryBlock beforeWrites;
+    p.getStateInformation (beforeWrites);
+    const float next = param->getValue() + 1.0f / 1024.0f; // the value of the next bump
+    spy.hostWrites = true;
+    std::thread ([&] { param->setValueNotifyingHost (0.25f); }).join();
+    param->setValueNotifyingHost (next);
+    spy.hostWrites = false;
+    told = spy.changes;
+    pastThrottle (engine);
+    CHECK (spy.changes == told);
+    CHECK (sameDocuments (engine.document(), document));
+    CHECK (engine.session().undoName() == undoName && engine.isDirty() == dirty);
+    juce::MemoryBlock after;
+    p.getStateInformation (after);
+    CHECK (after == beforeWrites);
+
+    // the next edit is told with a value the host does not have already
+    engine.session().perform ("Pitch", [&] (Document& d) { d.findTrack (id)->findNote (a)->pitchShift = -1.0f; return RenderRanges(); });
+    engine.update();
+    CHECK (spy.changes == told + 1);
+    CHECK (param->getValue() != next);
+    CHECK (spy.displayUpdates == 0);
+    p.removeListener (&spy);
+}
+
+VM_TEST ("the VST3 tells the host about edits with setDirty (nonParameterStateChanged), without parameters")
+{
+    auto processor = makeProcessor (juce::AudioProcessor::wrapperType_VST3);
+    auto& p = *processor;
+    CHECK (p.stateRevisionParameter() == nullptr);
+    WrapperSpy spy;
+    p.addListener (&spy);
+    p.prepareToPlay (rate, blockSize);
+    p.engine().addTrack (makeAudio (1.0, rate, 1, 3), "one");
+    CHECK (settle (p.engine()));
+    CHECK (spy.displayUpdates >= 1 && spy.nonParameterState && ! spy.parameterInfo);
+    CHECK (spy.changes == 0);
+    p.removeListener (&spy);
+}
