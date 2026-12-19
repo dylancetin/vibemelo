@@ -95,7 +95,7 @@ private:
     void changed();
     bool readMonoInstance(); // true if it changed
 
-    static constexpr int monoNoteHeight = 70, compactSaving = 68;
+    static constexpr int monoNoteHeight = 58, compactSaving = 68;
     AppContext& ctx;
     IconButton action;
     bool dragActive = false;

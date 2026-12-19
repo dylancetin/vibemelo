@@ -333,9 +333,9 @@ void EmptyState::paint (juce::Graphics& g)
         note.removeFromLeft (10);
         g.setColour (theme::textDim);
         g.setFont (theme::font (12.0f));
-        g.drawFittedText ("This instance edits one channel. In dual mono on a stereo track, left and right are separate instances: "
-                          "transfer and edit each one, or insert VibeMelo as Stereo to edit both together.",
-                          note, juce::Justification::topLeft, 4, 1.0f);
+        g.drawFittedText ("Mono instance: edits one channel. In dual mono on a stereo track, left and right are separate "
+                          "instances, each with its own transfer.",
+                          note, juce::Justification::topLeft, 3, 1.0f);
     }
     drawIcon (g, jobs.empty() ? (ctx.standalone ? Icon::Drop : Icon::Record) : Icon::Note, r.removeFromTop (34).toFloat().withSizeKeepingCentre (30.0f, 30.0f),
               jobs.empty() && ! ctx.standalone ? theme::record : theme::accent);
